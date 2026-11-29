@@ -38,7 +38,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Resolve run metadata
         id: meta
@@ -77,7 +77,7 @@ jobs:
 
       - name: Restore morning snapshot (noon mode)
         if: steps.meta.outputs.mode == 'noon'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: state/morning_snapshot.json
           key: weather-snapshot-${{ steps.meta.outputs.today }}-latest
@@ -122,7 +122,7 @@ jobs:
 
       - name: Save morning snapshot (morning mode)
         if: steps.meta.outputs.mode == 'morning' && hashFiles('state/morning_snapshot.json') != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: state/morning_snapshot.json
           key: weather-snapshot-${{ steps.meta.outputs.today }}-${{ github.run_id }}

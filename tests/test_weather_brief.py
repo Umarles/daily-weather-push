@@ -255,6 +255,19 @@ class WeatherBriefTests(unittest.TestCase):
         self.assertIn("<strong>防晒</strong>", html_out)
         self.assertIn("<table", html_out)
 
+    def test_uv_cloud_adjustment_and_table_range(self) -> None:
+        # Clear sky: no reduction
+        self.assertEqual(wb.adjust_uv_for_clouds(3.7, 3.7, 0), 3.7)
+        # Overcast where upstream missed local clouds: attenuated conservatively
+        self.assertEqual(wb.adjust_uv_for_clouds(4.0, 4.0, 100), 1.8)
+        # Overcast where upstream already attenuated: keep upstream value
+        self.assertEqual(wb.adjust_uv_for_clouds(2.1, 4.0, 90), 2.1)
+
+        bundle = make_day(uv=3.6)
+        bundle.hourly[16].uv_index = 0.4
+        _, content = wb.render_morning_brief(bundle, DEFAULT_THRESHOLDS)
+        self.assertIn("0.4–3.6", content)
+
 
 if __name__ == "__main__":
     unittest.main()

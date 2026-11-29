@@ -56,8 +56,8 @@ Fork 仓库后，进入你的仓库 **Actions** 页面启用 Workflows。
 
 程序自动按 **WxPusher → 邮箱 SMTP → PushPlus** 顺序识别已配置通道（也可通过 `NOTIFY_CHANNEL` 手动指定）：
 
-1. **WxPusher 微信推送（免费，免付费实名）**：
-   - 登录 [WxPusher 后台](https://wxpusher.zjiecode.com/admin/) 微信扫码创建应用，获取 `appToken` 并关注服务号获取你的 `UID`。
+1. **WxPusher 推送（免费，免付费实名，需安装 WxPusher App，支持安卓 / iOS / 鸿蒙）**：
+   - 登录 [WxPusher 后台](https://wxpusher.zjiecode.com/admin/) 微信扫码创建应用获取 `appToken`（`AT_` 开头），安装 WxPusher App 登录订阅该应用并复制你的 `UID`（`UID_` 开头）。
    - 添加 2 个 Secrets：`WXPUSHER_APP_TOKEN`、`WXPUSHER_UID`。
 2. **个人邮箱 SMTP（永久免费、不依赖第三方平台；QQ 邮箱配合微信「QQ邮箱提醒」一样弹窗）**：
    - 添加 2 个 Secrets：`SMTP_USER`（完整邮箱地址，如 `123456@qq.com`，自动推断 `smtp.qq.com` / `smtp.163.com`）、`SMTP_PASS`（邮箱 SMTP 授权码）。
