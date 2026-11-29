@@ -7,9 +7,11 @@ import argparse
 import base64
 import gzip
 import hashlib
+import html
 import json
 import os
 import re
+import smtplib
 import sys
 import time
 import urllib.error
@@ -17,6 +19,9 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from email.header import Header
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Any
 
@@ -192,6 +197,15 @@ def resolve_qweather_auth(
     return "none", {}
 
 
+def _decompress_if_gzip(raw: bytes, encoding: str = "") -> bytes:
+    if "gzip" in encoding.lower() or (len(raw) >= 2 and raw[:2] == b"\x1f\x8b"):
+        try:
+            return gzip.decompress(raw)
+        except Exception:
+            return raw
+    return raw
+
+
 def http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int = HTTP_TIMEOUT) -> Any:
     req_headers = {
         "User-Agent": USER_AGENT,
@@ -201,12 +215,25 @@ def http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int 
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-        encoding = (resp.headers.get("Content-Encoding") or "").lower()
-        if "gzip" in encoding or (len(raw) >= 2 and raw[:2] == b"\x1f\x8b"):
-            raw = gzip.decompress(raw)
-        return json.loads(raw.decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = _decompress_if_gzip(resp.read(), resp.headers.get("Content-Encoding") or "")
+            return json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            err_raw = _decompress_if_gzip(exc.read(), exc.headers.get("Content-Encoding") or "")
+            err_json = json.loads(err_raw.decode("utf-8", errors="replace"))
+            if isinstance(err_json, dict):
+                err_obj = err_json.get("error") if isinstance(err_json.get("error"), dict) else err_json
+                title = str(err_obj.get("title") or "").strip()
+                msg = str(err_obj.get("detail") or err_obj.get("message") or "").strip()
+                parts = [p for p in (title, msg) if p]
+                if parts:
+                    detail = f" ({': '.join(parts)})"
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {exc.code} {exc.reason}{detail}") from None
 
 
 def http_post_json(url: str, payload: dict[str, Any], timeout: int = HTTP_TIMEOUT) -> Any:
@@ -1039,6 +1066,181 @@ def send_pushplus(token: str, title: str, content: str) -> dict[str, Any]:
     return resp
 
 
+def send_wxpusher(app_token: str, uids_raw: str, title: str, content: str) -> dict[str, Any]:
+    uids = [u.strip() for u in re.split(r"[,;\s]+", uids_raw.strip()) if u.strip()]
+    if not uids:
+        raise RuntimeError("WXPUSHER_UID is empty.")
+    resp = http_post_json(
+        "https://wxpusher.zjiecode.com/api/send/message",
+        {
+            "appToken": app_token.strip(),
+            "summary": title[:99],
+            "content": content,
+            "contentType": 3,
+            "uids": uids,
+        },
+    )
+    if resp.get("code") != 1000:
+        raise RuntimeError(f"WxPusher send failed: code={resp.get('code')} msg={resp.get('msg')}")
+    return resp
+
+
+def infer_smtp_host(user_email: str) -> str:
+    domain = user_email.strip().split("@")[-1].lower() if "@" in user_email else ""
+    known = {
+        "qq.com": "smtp.qq.com",
+        "foxmail.com": "smtp.qq.com",
+        "163.com": "smtp.163.com",
+        "126.com": "smtp.126.com",
+        "gmail.com": "smtp.gmail.com",
+        "outlook.com": "smtp-mail.outlook.com",
+        "hotmail.com": "smtp-mail.outlook.com",
+    }
+    return known.get(domain, f"smtp.{domain}" if domain else "")
+
+
+def _inline_md_to_html(text: str) -> str:
+    escaped = html.escape(text)
+    return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
+
+
+def markdown_to_email_html(md_text: str) -> str:
+    lines = md_text.splitlines()
+    blocks: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        if not line:
+            i += 1
+            continue
+        if line.startswith("#### "):
+            blocks.append(f"<h4 style='margin:14px 0 6px;color:#1f2937;'>{_inline_md_to_html(line[5:])}</h4>")
+            i += 1
+        elif line.startswith("### "):
+            blocks.append(f"<h3 style='margin:0 0 10px;color:#111827;'>{_inline_md_to_html(line[4:])}</h3>")
+            i += 1
+        elif line.startswith("> "):
+            blocks.append(
+                f"<p style='margin:12px 0 0;padding:8px 10px;background:#f3f4f6;color:#4b5563;"
+                f"font-size:12px;border-radius:6px;'>{_inline_md_to_html(line[2:])}</p>"
+            )
+            i += 1
+        elif line.startswith("- "):
+            items: list[str] = []
+            while i < len(lines) and lines[i].strip().startswith("- "):
+                items.append(f"<li style='margin:4px 0;'>{_inline_md_to_html(lines[i].strip()[2:])}</li>")
+                i += 1
+            blocks.append(f"<ul style='margin:4px 0 8px;padding-left:20px;'>{''.join(items)}</ul>")
+        elif line.startswith("|"):
+            table_lines: list[str] = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                table_lines.append(lines[i].strip())
+                i += 1
+            rows: list[str] = []
+            for row_idx, rline in enumerate(table_lines):
+                cells = [c.strip() for c in rline.strip("|").split("|")]
+                if row_idx == 1 and all(set(c) <= set("-: ") for c in cells):
+                    continue
+                tag = "th" if row_idx == 0 else "td"
+                bg = "background:#f9fafb;font-weight:600;" if row_idx == 0 else ""
+                row_html = "".join(
+                    f"<{tag} style='border:1px solid #e5e7eb;padding:6px 8px;text-align:left;{bg}'>"
+                    f"{_inline_md_to_html(c)}</{tag}>"
+                    for c in cells
+                )
+                rows.append(f"<tr>{row_html}</tr>")
+            blocks.append(
+                f"<table style='border-collapse:collapse;width:100%;font-size:13px;margin:6px 0;'>{''.join(rows)}</table>"
+            )
+        else:
+            blocks.append(f"<p style='margin:6px 0;'>{_inline_md_to_html(line)}</p>")
+            i += 1
+
+    body = "\n".join(blocks)
+    return (
+        "<!doctype html><html><body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,sans-serif;"
+        f"color:#1f2937;line-height:1.6;max-width:640px;margin:0 auto;padding:12px;'>{body}</body></html>"
+    )
+
+
+def send_email_smtp(
+    smtp_user: str,
+    smtp_pass: str,
+    title: str,
+    content: str,
+    smtp_host: str = "",
+    smtp_port: int = 465,
+    smtp_to: str = "",
+) -> None:
+    host = smtp_host.strip() or infer_smtp_host(smtp_user)
+    if not host:
+        raise RuntimeError("Missing SMTP_HOST (could not infer from SMTP_USER).")
+    recipient = smtp_to.strip() or smtp_user.strip()
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = Header(title, "utf-8")
+    msg["From"] = smtp_user.strip()
+    msg["To"] = recipient
+    msg.attach(MIMEText(content, "plain", "utf-8"))
+    msg.attach(MIMEText(markdown_to_email_html(content), "html", "utf-8"))
+
+    if smtp_port == 587:
+        with smtplib.SMTP(host, smtp_port, timeout=HTTP_TIMEOUT) as server:
+            server.starttls()
+            server.login(smtp_user.strip(), smtp_pass.strip())
+            server.sendmail(smtp_user.strip(), [recipient], msg.as_string())
+    else:
+        with smtplib.SMTP_SSL(host, smtp_port, timeout=HTTP_TIMEOUT) as server:
+            server.login(smtp_user.strip(), smtp_pass.strip())
+            server.sendmail(smtp_user.strip(), [recipient], msg.as_string())
+
+
+def resolve_notify_channel(env: dict[str, str] | None = None) -> str:
+    env_map = os.environ if env is None else env
+    explicit = (env_map.get("NOTIFY_CHANNEL") or "").strip().lower()
+    if explicit in ("wxpusher", "email", "pushplus"):
+        return explicit
+    if (env_map.get("WXPUSHER_APP_TOKEN") or "").strip() and (env_map.get("WXPUSHER_UID") or "").strip():
+        return "wxpusher"
+    if (env_map.get("SMTP_USER") or "").strip() and (env_map.get("SMTP_PASS") or "").strip():
+        return "email"
+    if (env_map.get("PUSHPLUS_TOKEN") or "").strip():
+        return "pushplus"
+    return "none"
+
+
+def dispatch_notification(title: str, content: str, env: dict[str, str] | None = None) -> str:
+    env_map = os.environ if env is None else env
+    channel = resolve_notify_channel(env_map)
+    if channel == "wxpusher":
+        send_wxpusher(
+            env_map.get("WXPUSHER_APP_TOKEN", ""),
+            env_map.get("WXPUSHER_UID", ""),
+            title,
+            content,
+        )
+        return "wxpusher"
+    if channel == "email":
+        port_raw = (env_map.get("SMTP_PORT") or "465").strip()
+        send_email_smtp(
+            smtp_user=env_map.get("SMTP_USER", ""),
+            smtp_pass=env_map.get("SMTP_PASS", ""),
+            title=title,
+            content=content,
+            smtp_host=env_map.get("SMTP_HOST", ""),
+            smtp_port=int(port_raw) if port_raw.isdigit() else 465,
+            smtp_to=env_map.get("SMTP_TO", ""),
+        )
+        return "email"
+    if channel == "pushplus":
+        send_pushplus(env_map.get("PUSHPLUS_TOKEN", ""), title, content)
+        return "pushplus"
+    raise SystemExit(
+        "No notification channel configured. Set WXPUSHER_APP_TOKEN+WXPUSHER_UID, "
+        "SMTP_USER+SMTP_PASS, or PUSHPLUS_TOKEN (or pass --dry-run)."
+    )
+
+
 def load_config(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -1077,7 +1279,6 @@ def main(argv: list[str] | None = None) -> int:
     qweather_key_id = os.environ.get("QWEATHER_KEY_ID", "").strip() or None
     qweather_private_key = os.environ.get("QWEATHER_PRIVATE_KEY", "").strip() or None
     qweather_api_key = os.environ.get("QWEATHER_API_KEY", "").strip() or None
-    pushplus_token = os.environ.get("PUSHPLUS_TOKEN", "").strip()
 
     bundle = build_weather_bundle(
         location_key=loc_key,
@@ -1138,18 +1339,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"=== DRY RUN CONTENT ===\n{content}")
         return 0
 
-    if not pushplus_token:
-        raise SystemExit("Missing PUSHPLUS_TOKEN environment variable (use --dry-run to preview locally).")
-
-    send_pushplus(pushplus_token, title, content)
+    sent_channel = dispatch_notification(title, content)
     if mask_logs:
         extra = f" changes={change_count}" if mode == "noon" else ""
         print(
             f"[info] date={today_str} mode={mode} source={bundle.source_code} "
-            f"auth={bundle.qweather_auth} push=sent{extra}"
+            f"auth={bundle.qweather_auth} channel={sent_channel} push=sent{extra}"
         )
     else:
-        print(f"[info] PushPlus sent successfully ({mode}): {title}")
+        print(f"[info] Notification sent via {sent_channel} ({mode}): {title}")
     return 0
 
 

@@ -237,6 +237,24 @@ class WeatherBriefTests(unittest.TestCase):
         self.assertNotIn("-0", title)
         self.assertNotIn("-0", content)
 
+    def test_notify_channel_resolution_and_html(self) -> None:
+        self.assertEqual(
+            wb.resolve_notify_channel(
+                {"PUSHPLUS_TOKEN": "p1", "WXPUSHER_APP_TOKEN": "AT_1", "WXPUSHER_UID": "UID_1"}
+            ),
+            "wxpusher",
+        )
+        self.assertEqual(
+            wb.resolve_notify_channel({"PUSHPLUS_TOKEN": "p1", "SMTP_USER": "a@qq.com", "SMTP_PASS": "secret"}),
+            "email",
+        )
+        self.assertEqual(wb.resolve_notify_channel({"PUSHPLUS_TOKEN": "p1"}), "pushplus")
+        self.assertEqual(wb.infer_smtp_host("demo@qq.com"), "smtp.qq.com")
+        self.assertEqual(wb.infer_smtp_host("demo@163.com"), "smtp.163.com")
+        html_out = wb.markdown_to_email_html("### 标题\n- **防晒**：需要\n| 时段 | UV |\n| :--- | :--- |\n| 午 | 4.0 |")
+        self.assertIn("<strong>防晒</strong>", html_out)
+        self.assertIn("<table", html_out)
+
 
 if __name__ == "__main__":
     unittest.main()

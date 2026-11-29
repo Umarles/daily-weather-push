@@ -1,6 +1,6 @@
 # weather-brief
 
-基于 **GitHub Actions + PushPlus** 的每日天气决策简报：零服务器成本，把枯燥的气象指标直接翻译成「带不带伞、涂不涂防晒、怎么穿衣、傍晚适不适合跑步」的一眼结论，并支持**午间静默复核**（只在下午天气显著变盘时补推）与**公开仓库隐私保护**。
+基于 **GitHub Actions** 的每日天气决策简报（支持 **WxPusher 微信 / 邮箱 SMTP / PushPlus** 多通道推送）：零服务器成本，把枯燥的气象指标直接翻译成「带不带伞、涂不涂防晒、怎么穿衣、傍晚适不适合跑步」的一眼结论，并支持**午间静默复核**（只在下午天气显著变盘时补推）与**公开仓库隐私保护**。
 
 ## 特性
 
@@ -52,10 +52,18 @@ Fork 仓库后，进入你的仓库 **Actions** 页面启用 Workflows。
 ### 2. 配置 GitHub Secrets
 打开仓库 **Settings → Secrets and variables → Actions → Secrets**：
 
-#### 必填（极简模式，直接用 Open-Meteo 跑通）
-| Secret 名 | 说明 |
-| :--- | :--- |
-| `PUSHPLUS_TOKEN` | 前往 [PushPlus](https://www.pushplus.plus/) 微信扫码登录后获取的推送 Token |
+#### 必填：任选一种推送通道（三选一，推荐前两种完全免费）
+
+程序自动按 **WxPusher → 邮箱 SMTP → PushPlus** 顺序识别已配置通道（也可通过 `NOTIFY_CHANNEL` 手动指定）：
+
+1. **WxPusher 微信推送（免费，免付费实名）**：
+   - 登录 [WxPusher 后台](https://wxpusher.zjiecode.com/admin/) 微信扫码创建应用，获取 `appToken` 并关注服务号获取你的 `UID`。
+   - 添加 2 个 Secrets：`WXPUSHER_APP_TOKEN`、`WXPUSHER_UID`。
+2. **个人邮箱 SMTP（永久免费、不依赖第三方平台；QQ 邮箱配合微信「QQ邮箱提醒」一样弹窗）**：
+   - 添加 2 个 Secrets：`SMTP_USER`（完整邮箱地址，如 `123456@qq.com`，自动推断 `smtp.qq.com` / `smtp.163.com`）、`SMTP_PASS`（邮箱 SMTP 授权码）。
+   - 可选：`SMTP_HOST`（非主流邮箱时填写）、`SMTP_PORT`（默认 `465` SSL）、`SMTP_TO`（默认发给自己）。
+3. **PushPlus（兼容已实名老用户）**：
+   - 添加 1 个 Secret：`PUSHPLUS_TOKEN`。
 
 #### 自定义你的地点（公开仓库强烈建议放 Secrets，不改 `config.json`）
 支持两种方式（二选一）：
