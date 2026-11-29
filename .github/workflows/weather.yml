@@ -18,7 +18,7 @@ on:
           - noon
           - auto
       dry_run:
-        description: "仅演练，不实际发微信"
+        description: "仅演练，不实际发送通知"
         required: false
         default: false
         type: boolean
@@ -126,3 +126,23 @@ jobs:
         with:
           path: state/morning_snapshot.json
           key: weather-snapshot-${{ steps.meta.outputs.today }}-${{ github.run_id }}
+
+      - name: Notify on failure (sanitized)
+        if: failure() && inputs.dry_run != true
+        continue-on-error: true
+        shell: bash
+        env:
+          MASK_LOGS: "true"
+          NOTIFY_CHANNEL: ${{ secrets.NOTIFY_CHANNEL || vars.NOTIFY_CHANNEL }}
+          WXPUSHER_APP_TOKEN: ${{ secrets.WXPUSHER_APP_TOKEN }}
+          WXPUSHER_UID: ${{ secrets.WXPUSHER_UID }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          SMTP_TO: ${{ secrets.SMTP_TO }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          RUN_MODE: ${{ steps.meta.outputs.mode }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 weather_brief.py --notify-failure --mode "${RUN_MODE:-auto}" --run-url "$RUN_URL" --mask-logs

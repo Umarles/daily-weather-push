@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install lint and test dependencies
+        shell: bash
+        run: |
+          python3 -c "import cryptography" 2>/dev/null || pip install --quiet -r requirements-jwt.txt
+          python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
+          pip install --quiet ruff
+
+      - name: Lint with Ruff
+        shell: bash
+        run: ruff check src tests weather_brief.py
+
+      - name: Run unit tests and config validation
+        shell: bash
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 -c "import json, pathlib; json.loads(pathlib.Path('config.json').read_text(encoding='utf-8')); print('CONFIG_JSON_OK')"
+          python3 -c "import yaml, pathlib; [yaml.safe_load(p.read_text(encoding='utf-8')) for p in pathlib.Path('.github/workflows').glob('*.yml')]; print('WORKFLOWS_YAML_OK')"

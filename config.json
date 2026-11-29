@@ -1,6 +1,13 @@
 {
   "active_location": "beijing",
   "timezone": "Asia/Shanghai",
+  "features": {
+    "show_running": true,
+    "show_aqi": true,
+    "show_yesterday_diff": true,
+    "show_tomorrow_alert": true,
+    "show_humidity_tips": true
+  },
   "locations": {
     "beijing": {
       "name": "北京",
@@ -27,6 +34,11 @@
     "run_end_hour": 22,
     "run_aqi_good": 100,
     "run_aqi_bad": 150,
+    "tomorrow_alert": {
+      "temp_drop_min": 5.0,
+      "rain_mm_min": 5.0,
+      "gust_min": 29
+    },
     "noon_diff": {
       "rain_prob_jump": 20,
       "rain_prob_cross": 40,

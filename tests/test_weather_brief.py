@@ -1,8 +1,20 @@
 import base64
+import io
 import json
+import sys
 import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
 
-import weather_brief as wb
+_SRC = str(Path(__file__).resolve().parent.parent / "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+from weather_brief import analyzer, config, notifiers, renderer, utils  # noqa: E402
+from weather_brief.models import HourlyPoint, WarningItem, WeatherBundle  # noqa: E402
+from weather_brief.providers.open_meteo import adjust_uv_for_clouds  # noqa: E402
+from weather_brief.providers.qweather import generate_qweather_jwt, resolve_qweather_auth  # noqa: E402
 
 
 def _b64url_decode(segment: str) -> bytes:
@@ -18,15 +30,17 @@ def make_day(
     uv: float = 1.5,
     rain_prob: int = 5,
     rain_mm: float = 0.0,
+    humidity: int | None = 50,
     aqi: int = 45,
     location_key: str = "beijing",
     location_name: str = "北京",
     lat: float = 39.9042,
     lon: float = 116.4074,
-    warnings: list[wb.WarningItem] | None = None,
-) -> wb.WeatherBundle:
+    sunset: str | None = "17:20",
+    warnings: list[WarningItem] | None = None,
+) -> WeatherBundle:
     hourly = [
-        wb.HourlyPoint(
+        HourlyPoint(
             hour=h,
             date_str="2026-11-29",
             temp=temp,
@@ -37,20 +51,22 @@ def make_day(
             uv_index=uv if 10 <= h <= 15 else 0.2,
             rain_prob=rain_prob,
             rain_mm=rain_mm,
+            humidity=humidity,
             pm25=20.0,
             cn_aqi=aqi,
         )
         for h in range(24)
     ]
-    return wb.WeatherBundle(
+    return WeatherBundle(
         location_key=location_key,
         location_name=location_name,
-        location_hash=wb.compute_location_hash(location_key, lat, lon),
+        location_hash=utils.compute_location_hash(location_key, lat, lon),
         date_str="2026-11-29",
         hourly=hourly,
+        sunset=sunset,
         warnings=warnings or [],
         current_aqi=aqi,
-        current_aqi_category=wb.aqi_category(aqi),
+        current_aqi_category=utils.aqi_category(aqi),
         source_label="Open-Meteo",
     )
 
@@ -69,6 +85,11 @@ DEFAULT_THRESHOLDS = {
     "run_end_hour": 22,
     "run_aqi_good": 100,
     "run_aqi_bad": 150,
+    "tomorrow_alert": {
+        "temp_drop_min": 5.0,
+        "rain_mm_min": 5.0,
+        "gust_min": 29,
+    },
     "noon_diff": {
         "rain_prob_jump": 20,
         "rain_prob_cross": 40,
@@ -83,61 +104,83 @@ DEFAULT_THRESHOLDS = {
 
 class WeatherBriefTests(unittest.TestCase):
     def test_beaufort_boundaries(self) -> None:
-        self.assertEqual(wb.beaufort_level(19), 3)
-        self.assertEqual(wb.beaufort_level(20), 4)
-        self.assertEqual(wb.beaufort_level(28), 4)
-        self.assertEqual(wb.beaufort_level(29), 5)
-        self.assertEqual(wb.beaufort_level(38), 5)
-        self.assertEqual(wb.beaufort_level(39), 6)
+        self.assertEqual(utils.beaufort_level(19), 3)
+        self.assertEqual(utils.beaufort_level(20), 4)
+        self.assertEqual(utils.beaufort_level(28), 4)
+        self.assertEqual(utils.beaufort_level(29), 5)
+        self.assertEqual(utils.beaufort_level(38), 5)
+        self.assertEqual(utils.beaufort_level(39), 6)
 
     def test_pm25_to_cn_aqi(self) -> None:
-        self.assertEqual(wb.pm25_to_cn_aqi(0), 0)
-        self.assertEqual(wb.pm25_to_cn_aqi(35), 50)
-        self.assertEqual(wb.pm25_to_cn_aqi(75), 100)
-        self.assertEqual(wb.pm25_to_cn_aqi(115), 150)
+        self.assertEqual(utils.pm25_to_cn_aqi(0), 0)
+        self.assertEqual(utils.pm25_to_cn_aqi(35), 50)
+        self.assertEqual(utils.pm25_to_cn_aqi(75), 100)
+        self.assertEqual(utils.pm25_to_cn_aqi(115), 150)
 
     def test_hour_ranges(self) -> None:
-        self.assertEqual(wb.format_hour_ranges([10, 11, 12, 14]), "10:00–13:00、14:00–15:00")
-        self.assertEqual(wb.format_hour_ranges([]), "无")
+        self.assertEqual(utils.format_hour_ranges([10, 11, 12, 14]), "10:00–13:00、14:00–15:00")
+        self.assertEqual(utils.format_hour_ranges([10, 11, 12], compact=True), "10–13点")
+        self.assertEqual(utils.format_hour_ranges([]), "无")
 
-    def test_morning_brief_uv_and_gust(self) -> None:
-        bundle = make_day(uv=4.2, gust=31.0, rain_prob=10)
-        title, content = wb.render_morning_brief(bundle, DEFAULT_THRESHOLDS)
+    def test_morning_brief_uv_gust_sunset_and_mobile_table(self) -> None:
+        windy_uv = make_day(uv=4.2, gust=31.0, rain_prob=10, humidity=34, sunset="17:20")
+        title, content = renderer.render_morning_brief(windy_uv, DEFAULT_THRESHOLDS)
         self.assertIn("无雨", title)
         self.assertIn("防晒(UV4)", title)
-        self.assertIn("10:00–16:00 UVI ≥ 3", content)
-        self.assertIn("风口慎撑伞", content)
+        self.assertIn("10–16点", content)
+        self.assertIn("不建议打伞防晒", content)
+        self.assertNotIn("km/h", content)
+        self.assertIn("17:20日落", content)
+        self.assertIn("宜晾晒/偏干注意保湿", content)
+        self.assertIn("| 时段 | 温/体感 | UV/雨 |", content)
+
+        calm_uv = make_day(uv=3.6, gust=22.0, rain_prob=0)
+        _, calm_content = renderer.render_morning_brief(calm_uv, DEFAULT_THRESHOLDS)
+        self.assertIn("可打伞防晒", calm_content)
+
+    def test_rain_intensity_shoe_warning_and_wet_cold(self) -> None:
+        self.assertEqual(analyzer.classify_rain_intensity(0.2, 0.6), ("零星小雨", False))
+        self.assertEqual(analyzer.classify_rain_intensity(1.2, 3.0), ("小雨", False))
+        self.assertEqual(analyzer.classify_rain_intensity(3.0, 6.0), ("中雨", True))
+        self.assertEqual(analyzer.classify_rain_intensity(9.5, 20.0), ("大雨", True))
+
+        wet_cold = make_day(temp=6.0, feels=4.0, rain_prob=80, rain_mm=0.6, humidity=85)
+        title, content = renderer.render_morning_brief(wet_cold, DEFAULT_THRESHOLDS)
+        self.assertIn("带伞(中雨)", title)
+        self.assertIn("慎穿网面鞋", content)
+        self.assertIn("湿冷注意防风保暖", content)
+        self.assertIn("不宜室外晾晒", content)
 
     def test_noon_diff_skips_when_stable(self) -> None:
         morning = make_day(rain_prob=10, gust=20, uv=2.2, feels=15)
-        snap = wb.build_snapshot(morning, DEFAULT_THRESHOLDS)
+        snap = analyzer.build_snapshot(morning, DEFAULT_THRESHOLDS)
         self.assertNotIn("location_name", snap)
         noon_same = make_day(rain_prob=15, gust=22, uv=2.5, feels=14)
-        should_push, reasons, _ = wb.compare_noon_snapshot(snap, noon_same, DEFAULT_THRESHOLDS)
+        should_push, reasons, _ = analyzer.compare_noon_snapshot(snap, noon_same, DEFAULT_THRESHOLDS)
         self.assertFalse(should_push)
         self.assertEqual(reasons, [])
 
     def test_noon_diff_triggers_on_all_five_changes(self) -> None:
         morning = make_day(rain_prob=10, gust=20, uv=2.0, feels=16)
-        snap = wb.build_snapshot(morning, DEFAULT_THRESHOLDS)
+        snap = analyzer.build_snapshot(morning, DEFAULT_THRESHOLDS)
 
         noon_rain = make_day(rain_prob=55, rain_mm=1.2, gust=20, uv=2.0, feels=16)
-        ok, reasons, _ = wb.compare_noon_snapshot(snap, noon_rain, DEFAULT_THRESHOLDS)
+        ok, reasons, _ = analyzer.compare_noon_snapshot(snap, noon_rain, DEFAULT_THRESHOLDS)
         self.assertTrue(ok)
         self.assertTrue(any("降雨" in r for r in reasons))
 
         noon_gust = make_day(rain_prob=10, gust=32, uv=2.0, feels=16)
-        ok, reasons, _ = wb.compare_noon_snapshot(snap, noon_gust, DEFAULT_THRESHOLDS)
+        ok, reasons, _ = analyzer.compare_noon_snapshot(snap, noon_gust, DEFAULT_THRESHOLDS)
         self.assertTrue(ok)
-        self.assertTrue(any("阵风" in r for r in reasons))
+        self.assertTrue(any("风力" in r for r in reasons))
 
         noon_uv = make_day(rain_prob=10, gust=20, uv=3.8, feels=16)
-        ok, reasons, _ = wb.compare_noon_snapshot(snap, noon_uv, DEFAULT_THRESHOLDS)
+        ok, reasons, _ = analyzer.compare_noon_snapshot(snap, noon_uv, DEFAULT_THRESHOLDS)
         self.assertTrue(ok)
-        self.assertTrue(any("紫外线" in r for r in reasons))
+        self.assertTrue(any("UV" in r for r in reasons))
 
         noon_cold = make_day(rain_prob=10, gust=20, uv=2.0, feels=11)
-        ok, reasons, _ = wb.compare_noon_snapshot(snap, noon_cold, DEFAULT_THRESHOLDS)
+        ok, reasons, _ = analyzer.compare_noon_snapshot(snap, noon_cold, DEFAULT_THRESHOLDS)
         self.assertTrue(ok)
         self.assertTrue(any("转冷" in r for r in reasons))
 
@@ -146,18 +189,17 @@ class WeatherBriefTests(unittest.TestCase):
             gust=20,
             uv=2.0,
             feels=16,
-            warnings=[wb.WarningItem("w1", "北京市气象台发布大风蓝色预警", "Blue", "大风", "...")],
+            warnings=[WarningItem("w1", "北京市气象台发布大风蓝色预警", "Blue", "大风", "...")],
         )
-        ok, reasons, _ = wb.compare_noon_snapshot(snap, noon_warn, DEFAULT_THRESHOLDS)
+        ok, reasons, _ = analyzer.compare_noon_snapshot(snap, noon_warn, DEFAULT_THRESHOLDS)
         self.assertTrue(ok)
-        self.assertTrue(any("官方预警" in r for r in reasons))
+        self.assertTrue(any("新增预警" in r for r in reasons))
 
     def test_noon_diff_ignores_mismatched_location_snapshot(self) -> None:
         morning_bj = make_day(location_key="beijing", location_name="北京", lat=39.9042, lon=116.4074, feels=25)
-        snap_bj = wb.build_snapshot(morning_bj, DEFAULT_THRESHOLDS)
+        snap_bj = analyzer.build_snapshot(morning_bj, DEFAULT_THRESHOLDS)
         noon_sh = make_day(location_key="shanghai", location_name="上海", lat=31.2304, lon=121.4737, feels=15)
-        # Should NOT report a 10C cooling because snapshot belongs to another location
-        ok, reasons, _ = wb.compare_noon_snapshot(snap_bj, noon_sh, DEFAULT_THRESHOLDS)
+        ok, reasons, _ = analyzer.compare_noon_snapshot(snap_bj, noon_sh, DEFAULT_THRESHOLDS)
         self.assertFalse(ok)
         self.assertEqual(reasons, [])
 
@@ -173,9 +215,8 @@ class WeatherBriefTests(unittest.TestCase):
             encryption_algorithm=serialization.NoEncryption(),
         ).decode("utf-8")
 
-        # Also test single-line \n-escaped secret format
         escaped_pem = pem.replace("\n", "\\n")
-        token = wb.generate_qweather_jwt("PROJ123", "KID456", escaped_pem, now_ts=1795920000)
+        token = generate_qweather_jwt("PROJ123", "KID456", escaped_pem, now_ts=1795920000)
         parts = token.split(".")
         self.assertEqual(len(parts), 3)
 
@@ -185,88 +226,151 @@ class WeatherBriefTests(unittest.TestCase):
 
         self.assertEqual(header, {"alg": "EdDSA", "kid": "KID456"})
         self.assertEqual(payload, {"sub": "PROJ123", "iat": 1795919970, "exp": 1795920900})
-        # Raises InvalidSignature if verification fails
         pub.verify(sig, f"{parts[0]}.{parts[1]}".encode("ascii"))
 
-        auth_type, headers = wb.resolve_qweather_auth(
-            "demo.qweatherapi.com", "PROJ123", "KID456", pem, "LEGACY_KEY"
-        )
+        auth_type, headers = resolve_qweather_auth("demo.qweatherapi.com", "PROJ123", "KID456", pem, "LEGACY_KEY")
         self.assertEqual(auth_type, "jwt")
         self.assertTrue(headers["Authorization"].startswith("Bearer "))
 
-    def test_location_secret_resolution(self) -> None:
+    def test_multi_location_secret_resolution(self) -> None:
         cfg = {
             "active_location": "beijing",
             "locations": {"beijing": {"name": "北京", "lat": 39.9042, "lon": 116.4074}},
         }
-        # 1. LOCATIONS_JSON secret overrides config and picks first secret key when ACTIVE_LOCATION empty
         env = {
             "LOCATIONS_JSON": json.dumps(
                 {
                     "spot_a": {"name": "测试点A", "lat": 31.1, "lon": 121.2},
                     "spot_b": {"name": "测试点B", "lat": 22.5, "lon": 114.0},
                 }
-            )
+            ),
+            "ACTIVE_LOCATION": "spot_a, spot_b, spot_a",
         }
-        k, loc = wb.resolve_location(cfg, env=env)
-        self.assertEqual(k, "spot_a")
-        self.assertEqual(loc["name"], "测试点A")
+        locs = config.resolve_locations(cfg, env=env)
+        self.assertEqual([k for k, _ in locs], ["spot_a", "spot_b"])
 
-        # 2. ACTIVE_LOCATION selects spot_b
-        env["ACTIVE_LOCATION"] = "spot_b"
-        k, loc = wb.resolve_location(cfg, env=env)
-        self.assertEqual(k, "spot_b")
-        self.assertEqual(loc["name"], "测试点B")
-
-        # 3. Direct single-location env vars take top precedence
         env2 = {"LOCATION_NAME": "单点", "LOCATION_LAT": "30.1234", "LOCATION_LON": "120.5678"}
-        k, loc = wb.resolve_location(cfg, env=env2)
+        k, loc = config.resolve_location(cfg, env=env2)
         self.assertEqual(k, "custom")
         self.assertAlmostEqual(loc["lat"], 30.1234)
 
-    def test_sanitize_log_text(self) -> None:
+    def test_sanitize_log_text_and_no_negative_zero(self) -> None:
         msg = "HTTP error at https://demo.qweatherapi.com/v7/weather/24h?location=116.41,39.90 (lat=39.9042)"
-        redacted = wb.sanitize_log_text(msg, mask_logs=True)
+        redacted = utils.sanitize_log_text(msg, mask_logs=True)
         self.assertNotIn("demo.qweatherapi.com", redacted)
         self.assertNotIn("116.41", redacted)
         self.assertNotIn("39.9042", redacted)
 
-    def test_no_negative_zero_display(self) -> None:
         bundle = make_day(temp=-0.2, feels=-0.3)
-        title, content = wb.render_morning_brief(bundle, DEFAULT_THRESHOLDS)
+        title, content = renderer.render_morning_brief(bundle, DEFAULT_THRESHOLDS)
         self.assertNotIn("-0", title)
         self.assertNotIn("-0", content)
 
-    def test_notify_channel_resolution_and_html(self) -> None:
+    def test_notify_channel_resolution_html_and_failure_alert(self) -> None:
         self.assertEqual(
-            wb.resolve_notify_channel(
+            notifiers.resolve_notify_channel(
                 {"PUSHPLUS_TOKEN": "p1", "WXPUSHER_APP_TOKEN": "AT_1", "WXPUSHER_UID": "UID_1"}
             ),
             "wxpusher",
         )
         self.assertEqual(
-            wb.resolve_notify_channel({"PUSHPLUS_TOKEN": "p1", "SMTP_USER": "a@qq.com", "SMTP_PASS": "secret"}),
+            notifiers.resolve_notify_channel({"PUSHPLUS_TOKEN": "p1", "SMTP_USER": "a@qq.com", "SMTP_PASS": "secret"}),
             "email",
         )
-        self.assertEqual(wb.resolve_notify_channel({"PUSHPLUS_TOKEN": "p1"}), "pushplus")
-        self.assertEqual(wb.infer_smtp_host("demo@qq.com"), "smtp.qq.com")
-        self.assertEqual(wb.infer_smtp_host("demo@163.com"), "smtp.163.com")
-        html_out = wb.markdown_to_email_html("### 标题\n- **防晒**：需要\n| 时段 | UV |\n| :--- | :--- |\n| 午 | 4.0 |")
+        self.assertEqual(notifiers.resolve_notify_channel({"PUSHPLUS_TOKEN": "p1"}), "pushplus")
+        self.assertEqual(notifiers.infer_smtp_host("demo@qq.com"), "smtp.qq.com")
+        html_out = renderer.markdown_to_email_html("### 标题\n- **防晒**：需要\n| 时段 | UV |\n| :--- | :--- |\n| 午 | 4.0 |")
         self.assertIn("<strong>防晒</strong>", html_out)
         self.assertIn("<table", html_out)
 
+        with mock.patch.object(notifiers, "dispatch_notification", return_value="wxpusher") as m_disp:
+            ch = notifiers.send_failure_alert(
+                run_url="https://github.com/example/repo/actions/runs/1",
+                mode="morning",
+                env={"WXPUSHER_APP_TOKEN": "AT_1", "WXPUSHER_UID": "UID_1"},
+            )
+            self.assertEqual(ch, "wxpusher")
+            m_disp.assert_called_once()
+            self.assertIn("运行失败", m_disp.call_args.args[0])
+
     def test_uv_cloud_adjustment_and_table_range(self) -> None:
-        # Clear sky: no reduction
-        self.assertEqual(wb.adjust_uv_for_clouds(3.7, 3.7, 0), 3.7)
-        # Overcast where upstream missed local clouds: attenuated conservatively
-        self.assertEqual(wb.adjust_uv_for_clouds(4.0, 4.0, 100), 1.8)
-        # Overcast where upstream already attenuated: keep upstream value
-        self.assertEqual(wb.adjust_uv_for_clouds(2.1, 4.0, 90), 2.1)
+        self.assertEqual(adjust_uv_for_clouds(3.7, 3.7, 0), 3.7)
+        self.assertEqual(adjust_uv_for_clouds(4.0, 4.0, 100), 1.8)
+        self.assertEqual(adjust_uv_for_clouds(2.1, 4.0, 90), 2.1)
 
         bundle = make_day(uv=3.6)
         bundle.hourly[16].uv_index = 0.4
-        _, content = wb.render_morning_brief(bundle, DEFAULT_THRESHOLDS)
-        self.assertIn("0.4–3.6", content)
+        _, content = renderer.render_morning_brief(bundle, DEFAULT_THRESHOLDS)
+        self.assertIn("0.4~3.6", content)
+
+    def test_yesterday_diff_tomorrow_alert_and_feature_toggles(self) -> None:
+        today = make_day(feels=14.0, gust=18.0, humidity=35)
+        today.yesterday_hourly = make_day(feels=19.0).hourly
+        today.tomorrow_hourly = make_day(feels=7.0, rain_prob=80, rain_mm=0.6, gust=31.0).hourly
+
+        _, content = renderer.render_morning_brief(today, DEFAULT_THRESHOLDS)
+        self.assertIn("比昨冷5℃", content)
+        self.assertIn("📅 **明日**", content)
+        self.assertIn("降温约", content)
+        self.assertIn("大风", content)
+
+        _, slim = renderer.render_morning_brief(
+            today,
+            DEFAULT_THRESHOLDS,
+            features={
+                "show_running": False,
+                "show_aqi": False,
+                "show_yesterday_diff": False,
+                "show_tomorrow_alert": False,
+                "show_humidity_tips": False,
+            },
+        )
+        self.assertNotIn("跑步", slim)
+        self.assertNotIn("AQI", slim)
+        self.assertNotIn("比昨", slim)
+        self.assertNotIn("📅", slim)
+        self.assertNotIn("湿度", slim)
+
+        today.tomorrow_hourly = make_day(feels=13.0, rain_prob=10, rain_mm=0.0, gust=18.0).hourly
+        self.assertIsNone(analyzer.evaluate_tomorrow_alert(today, DEFAULT_THRESHOLDS))
+
+    def test_http_get_json_retries_transient_only(self) -> None:
+        class FakeResp:
+            headers: dict[str, str] = {}
+
+            def __enter__(self) -> "FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b'{"ok": true}'
+
+        err_503 = urllib.error.HTTPError("https://example.com", 503, "Service Unavailable", {}, io.BytesIO(b"{}"))
+        with mock.patch("urllib.request.urlopen", side_effect=[err_503, FakeResp()]) as m_open, mock.patch(
+            "time.sleep"
+        ) as m_sleep:
+            data = utils.http_get_json("https://example.com", retries=2, backoff_base=0.01)
+            self.assertEqual(data, {"ok": True})
+            self.assertEqual(m_open.call_count, 2)
+            self.assertEqual(m_sleep.call_count, 1)
+
+        err_401 = urllib.error.HTTPError(
+            "https://example.com",
+            401,
+            "Unauthorized",
+            {},
+            io.BytesIO(b'{"error":{"title":"Unauthorized","detail":"Invalid KID"}}'),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=[err_401]) as m_open2, mock.patch(
+            "time.sleep"
+        ) as m_sleep2:
+            with self.assertRaises(RuntimeError) as ctx:
+                utils.http_get_json("https://example.com", retries=2, backoff_base=0.01)
+            self.assertIn("Invalid KID", str(ctx.exception))
+            self.assertEqual(m_open2.call_count, 1)
+            self.assertEqual(m_sleep2.call_count, 0)
 
 
 if __name__ == "__main__":
