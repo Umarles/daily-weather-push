@@ -40,7 +40,7 @@
       "gust_min": 29
     },
     "noon_diff": {
-      "rain_prob_jump": 20,
+      "rain_prob_jump": 15,
       "rain_prob_cross": 40,
       "rain_mm_new": 0.5,
       "gust_cross": 29,

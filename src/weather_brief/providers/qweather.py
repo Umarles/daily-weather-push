@@ -49,7 +49,7 @@ def generate_qweather_jwt(
             "Missing 'cryptography' package required for QWeather JWT (pip install cryptography)."
         ) from exc
 
-    pem_bytes = normalize_pem(private_key_pem).encode("utf-8")
+    pem_bytes = normalize_pem(private_key_pem).encode()
     key = load_pem_private_key(pem_bytes, password=None)
     if not isinstance(key, Ed25519PrivateKey):
         raise ValueError("QWEATHER_PRIVATE_KEY must be an Ed25519 private key in PEM format.")
@@ -61,8 +61,8 @@ def generate_qweather_jwt(
         "iat": ts - 30,
         "exp": ts + ttl_seconds,
     }
-    header_b64 = _b64url(json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
-    payload_b64 = _b64url(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    header_b64 = _b64url(json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode())
+    payload_b64 = _b64url(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode())
     signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
     signature = key.sign(signing_input)
     return f"{header_b64}.{payload_b64}.{_b64url(signature)}"

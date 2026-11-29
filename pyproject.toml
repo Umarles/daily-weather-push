@@ -1,7 +1,7 @@
 [project]
-name = "weather-brief"
-version = "2.0.0"
-description = "Mobile-first daily weather decision briefing via GitHub Actions"
+name = "daily-weather-push"
+version = "2.1.0"
+description = "Mobile-first daily weather push via GitHub Actions: rain/UV/clothing/running advice + midday diff alerts"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"

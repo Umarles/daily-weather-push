@@ -17,7 +17,7 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment]
 
-USER_AGENT = "weather-brief/2.0 (+https://github.com)"
+USER_AGENT = "daily-weather-push/2.1 (+https://github.com)"
 HTTP_TIMEOUT = 15
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
 
@@ -35,7 +35,7 @@ def sanitize_log_text(text: str, mask_logs: bool) -> str:
 
 
 def compute_location_hash(location_key: str, lat: float, lon: float) -> str:
-    raw = f"{location_key}:{lat:.4f},{lon:.4f}".encode("utf-8")
+    raw = f"{location_key}:{lat:.4f},{lon:.4f}".encode()
     return hashlib.sha256(raw).hexdigest()[:12]
 
 
@@ -61,7 +61,7 @@ def _extract_http_error_detail(exc: urllib.error.HTTPError) -> str:
     try:
         enc = (exc.headers.get("Content-Encoding") if exc.headers else "") or ""
         err_raw = _decompress_if_gzip(exc.read(), enc)
-        err_json = json.loads(err_raw.decode("utf-8", errors="replace"))
+        err_json = json.loads(err_raw.decode(errors="replace"))
         if isinstance(err_json, dict):
             err_obj = err_json.get("error") if isinstance(err_json.get("error"), dict) else err_json
             title = str(err_obj.get("title") or "").strip()
@@ -94,7 +94,7 @@ def http_get_json(
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = _decompress_if_gzip(resp.read(), resp.headers.get("Content-Encoding") or "")
-                return json.loads(raw.decode("utf-8"))
+                return json.loads(raw.decode())
         except urllib.error.HTTPError as exc:
             detail = _extract_http_error_detail(exc)
             if exc.code in RETRYABLE_HTTP_CODES and attempt < retries:
@@ -116,7 +116,7 @@ def http_post_json(
     retries: int = 1,
     backoff_base: float = 2.0,
 ) -> Any:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    body = json.dumps(payload, ensure_ascii=False).encode()
     for attempt in range(retries + 1):
         req = urllib.request.Request(
             url,
@@ -131,7 +131,7 @@ def http_post_json(
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read()
-                return json.loads(raw.decode("utf-8"))
+                return json.loads(raw.decode())
         except urllib.error.HTTPError as exc:
             if exc.code in (502, 503, 504) and attempt < retries:
                 time.sleep(backoff_base * (2**attempt))

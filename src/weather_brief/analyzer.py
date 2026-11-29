@@ -117,6 +117,13 @@ def evaluate_humidity_tips(
 
 
 def clothing_advice(min_feels: float, max_feels: float, swing_warn: float) -> str:
+    swing = round(max_feels) - round(min_feels)
+    # Large diurnal swing: choose outer layer by morning cold + mention afternoon peel-off
+    if min_feels <= 10 and max_feels >= 22:
+        return f"早晚厚外套/卫衣，午后可脱至短袖（温差{swing}℃宜叠穿）"
+    if min_feels <= 5 and max_feels >= 15:
+        return f"早晚轻羽绒/厚外套，午后单穿卫衣（温差{swing}℃宜叠穿）"
+
     if max_feels <= 5:
         base = "羽绒服/厚棉服"
     elif max_feels <= 12:
@@ -130,7 +137,6 @@ def clothing_advice(min_feels: float, max_feels: float, swing_warn: float) -> st
     else:
         base = "透气短袖防暑"
 
-    swing = round(max_feels) - round(min_feels)
     if swing >= swing_warn:
         return f"{base}（温差{swing}℃宜叠穿）"
     return base
@@ -256,7 +262,7 @@ def evaluate_tomorrow_alert(bundle: WeatherBundle, thresholds: dict[str, Any]) -
 
 
 def _hash_warning_key(w: WarningItem) -> str:
-    return hashlib.sha256((w.id or w.title).encode("utf-8")).hexdigest()[:12]
+    return hashlib.sha256((w.id or w.title).encode()).hexdigest()[:12]
 
 
 def build_snapshot(bundle: WeatherBundle, thresholds: dict[str, Any]) -> dict[str, Any]:
@@ -279,7 +285,7 @@ def compare_noon_snapshot(
     thresholds: dict[str, Any],
 ) -> tuple[bool, list[str], dict[str, Any]]:
     diff_cfg = thresholds.get("noon_diff") or {}
-    rain_prob_jump = int(diff_cfg.get("rain_prob_jump", 20))
+    rain_prob_jump = int(diff_cfg.get("rain_prob_jump", 15))
     rain_prob_cross = int(diff_cfg.get("rain_prob_cross", 40))
     rain_mm_new = float(diff_cfg.get("rain_mm_new", 0.5))
     gust_cross = float(diff_cfg.get("gust_cross", 29))
@@ -340,9 +346,12 @@ def compare_noon_snapshot(
         for w in new_warns:
             reasons.append(f"⚠️ **新增预警**：{w.title}")
     else:
-        if aft_now["max_rain_prob"] >= max(50, rain_prob_cross) or aft_now["total_rain_mm"] >= rain_mm_new:
+        # Missing morning baseline: only alert on clear afternoon hazards to avoid false "change" noise
+        if aft_now["total_rain_mm"] >= 1.5 or (
+            aft_now["max_rain_prob"] >= 60 and aft_now["total_rain_mm"] >= rain_mm_new
+        ):
             reasons.append(
-                f"☔ **下午有雨**：概率 **{aft_now['max_rain_prob']}%**，预计 **{aft_now['total_rain_mm']:.1f}mm**"
+                f"☔ **下午有明显降雨**：概率 **{aft_now['max_rain_prob']}%**，预计 **{aft_now['total_rain_mm']:.1f}mm**"
             )
         if aft_now["max_gust"] >= gust_cross:
             reasons.append(

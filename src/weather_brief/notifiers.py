@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import smtplib
+import ssl
 from email.header import Header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -83,13 +84,14 @@ def send_email_smtp(
     msg.attach(MIMEText(content, "plain", "utf-8"))
     msg.attach(MIMEText(markdown_to_email_html(content), "html", "utf-8"))
 
+    tls_ctx = ssl.create_default_context()
     if smtp_port == 587:
         with smtplib.SMTP(host, smtp_port, timeout=HTTP_TIMEOUT) as server:
-            server.starttls()
+            server.starttls(context=tls_ctx)
             server.login(smtp_user.strip(), smtp_pass.strip())
             server.sendmail(smtp_user.strip(), [recipient], msg.as_string())
     else:
-        with smtplib.SMTP_SSL(host, smtp_port, timeout=HTTP_TIMEOUT) as server:
+        with smtplib.SMTP_SSL(host, smtp_port, timeout=HTTP_TIMEOUT, context=tls_ctx) as server:
             server.login(smtp_user.strip(), smtp_pass.strip())
             server.sendmail(smtp_user.strip(), [recipient], msg.as_string())
 
@@ -146,7 +148,7 @@ def send_failure_alert(run_url: str = "", mode: str = "", env: dict[str, str] | 
     channel = resolve_notify_channel(env_map)
     if channel == "none":
         return None
-    title = "⚠️ weather-brief 运行失败"
+    title = "⚠️ daily-weather-push 运行失败"
     lines = [
         "### 天气简报定时任务异常",
         f"- 模式：`{mode or 'unknown'}`",

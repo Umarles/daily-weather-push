@@ -5,6 +5,9 @@ on:
     branches: ["main"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -12,6 +15,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Install lint and test dependencies
         shell: bash
@@ -27,6 +32,7 @@ jobs:
       - name: Run unit tests and config validation
         shell: bash
         run: |
+          python3 weather_brief.py --help >/dev/null
           python3 -m unittest discover -s tests -v
           python3 -c "import json, pathlib; json.loads(pathlib.Path('config.json').read_text(encoding='utf-8')); print('CONFIG_JSON_OK')"
           python3 -c "import yaml, pathlib; [yaml.safe_load(p.read_text(encoding='utf-8')) for p in pathlib.Path('.github/workflows').glob('*.yml')]; print('WORKFLOWS_YAML_OK')"

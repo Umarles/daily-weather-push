@@ -70,30 +70,52 @@ def render_morning_brief(
     day_pts = select_hours(bundle.hourly, day_start, day_end)
     sm = summarize_period(day_pts)
 
-    rain_hours = [p.hour for p in day_pts if p.rain_prob >= rain_prob_min or p.rain_mm >= rain_mm_min]
+    rain_pts = [p for p in day_pts if p.rain_prob >= rain_prob_min or p.rain_mm >= rain_mm_min]
+    rain_hours = [p.hour for p in rain_pts]
     uv_pts = [p for p in day_pts if p.uv_index >= uv_min]
     uv_hours = [p.hour for p in uv_pts]
-    has_rain = bool(rain_hours)
+    has_rain = bool(rain_pts)
 
     if has_rain:
-        rain_label, shoe_warn = classify_rain_intensity(sm["max_rain_mm_hr"], sm["total_rain_mm"])
-        shoe_note = "，慎穿网面鞋" if shoe_warn else ""
         rain_range = format_hour_ranges(rain_hours, compact=True)
-        umbrella_line = (
-            f"**带伞** {rain_range}{rain_label}({sm['max_rain_prob']}%/{sm['total_rain_mm']:.1f}mm{shoe_note})"
-        )
-        title_rain = f"带伞({rain_label})"
+        has_snow = any(any(k in p.weather_text for k in ("雪", "冻雨", "冰雹")) for p in rain_pts)
+        rain_gust = max(p.wind_gust for p in rain_pts)
+        gust_lv = beaufort_level(rain_gust)
+
+        if has_snow:
+            precip_label = "降雪/雨夹雪"
+            shoe_note = "，防滑保暖"
+            umbrella_line = (
+                f"**带伞** {rain_range}{precip_label}({sm['max_rain_prob']}%/{sm['total_rain_mm']:.1f}mm{shoe_note})"
+            )
+            title_rain = "带伞(雪)"
+        elif sm["total_rain_mm"] < rain_mm_min:
+            umbrella_line = f"**备伞** {rain_range}可能有雨({sm['max_rain_prob']}%)"
+            title_rain = "备伞"
+        else:
+            rain_label, shoe_warn = classify_rain_intensity(sm["max_rain_mm_hr"], sm["total_rain_mm"])
+            shoe_note = "，慎穿网面鞋" if shoe_warn else ""
+            umbrella_line = (
+                f"**带伞** {rain_range}{rain_label}({sm['max_rain_prob']}%/{sm['total_rain_mm']:.1f}mm{shoe_note})"
+            )
+            title_rain = f"带伞({rain_label})"
+
+        if rain_gust >= gust_severe:
+            wind_note = f"，⚠️降雨时段{gust_lv}级大风难打伞"
+        elif rain_gust >= gust_warn:
+            wind_note = f"，降雨时段风偏大({gust_lv}级)慎撑伞"
+        else:
+            wind_note = ""
     else:
         umbrella_line = "无需带伞"
         title_rain = "无雨"
-
-    gust_lv = beaufort_level(sm["max_gust"])
-    if sm["max_gust"] >= gust_severe:
-        wind_note = f"，⚠️{gust_lv}级大风难打伞"
-    elif sm["max_gust"] >= gust_warn:
-        wind_note = f"，风偏大({gust_lv}级)慎撑伞"
-    else:
-        wind_note = "，风温和"
+        gust_lv = beaufort_level(sm["max_gust"])
+        if sm["max_gust"] >= gust_severe:
+            wind_note = f"，⚠️全天有{gust_lv}级大风注意防风"
+        elif sm["max_gust"] >= gust_warn:
+            wind_note = f"，风偏大({gust_lv}级)注意防风"
+        else:
+            wind_note = "，风温和"
     umbrella_full = umbrella_line + wind_note
 
     if uv_pts:

@@ -1,7 +1,9 @@
 import base64
+import contextlib
 import io
 import json
 import sys
+import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
@@ -11,7 +13,7 @@ _SRC = str(Path(__file__).resolve().parent.parent / "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from weather_brief import analyzer, config, notifiers, renderer, utils  # noqa: E402
+from weather_brief import analyzer, cli, config, notifiers, renderer, utils  # noqa: E402
 from weather_brief.models import HourlyPoint, WarningItem, WeatherBundle  # noqa: E402
 from weather_brief.providers.open_meteo import adjust_uv_for_clouds  # noqa: E402
 from weather_brief.providers.qweather import generate_qweather_jwt, resolve_qweather_auth  # noqa: E402
@@ -213,15 +215,15 @@ class WeatherBriefTests(unittest.TestCase):
             encoding=serialization.Encoding.PEM,
             format=serialization.PrivateFormat.PKCS8,
             encryption_algorithm=serialization.NoEncryption(),
-        ).decode("utf-8")
+        ).decode()
 
         escaped_pem = pem.replace("\n", "\\n")
         token = generate_qweather_jwt("PROJ123", "KID456", escaped_pem, now_ts=1795920000)
         parts = token.split(".")
         self.assertEqual(len(parts), 3)
 
-        header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
-        payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+        header = json.loads(_b64url_decode(parts[0]).decode())
+        payload = json.loads(_b64url_decode(parts[1]).decode())
         sig = _b64url_decode(parts[2])
 
         self.assertEqual(header, {"alg": "EdDSA", "kid": "KID456"})
@@ -371,6 +373,114 @@ class WeatherBriefTests(unittest.TestCase):
             self.assertIn("Invalid KID", str(ctx.exception))
             self.assertEqual(m_open2.call_count, 1)
             self.assertEqual(m_sleep2.call_count, 0)
+
+    def test_clothing_large_swing_snow_and_rain_window_wind(self) -> None:
+        # Morning 8C / Afternoon 25C must not recommend plain T-shirt
+        adv = analyzer.clothing_advice(8.0, 25.0, 10.0)
+        self.assertIn("早晚厚外套", adv)
+        self.assertNotIn("短袖为主", adv)
+
+        # 45% probability with 0mm precipitation -> "备伞" instead of "零星小雨"
+        prob_only = make_day(rain_prob=45, rain_mm=0.0, gust=15.0)
+        title, content = renderer.render_morning_brief(prob_only, DEFAULT_THRESHOLDS)
+        self.assertIn("备伞", title)
+        self.assertIn("可能有雨", content)
+        self.assertNotIn("零星小雨", content)
+
+        # Snow should never be labeled as rain
+        snow_day = make_day(temp=-1.0, feels=-4.0, rain_prob=80, rain_mm=0.5, gust=16.0)
+        for p in snow_day.hourly:
+            p.weather_text = "中雪"
+        title_s, content_s = renderer.render_morning_brief(snow_day, DEFAULT_THRESHOLDS)
+        self.assertIn("带伞(雪)", title_s)
+        self.assertIn("降雪/雨夹雪", content_s)
+        self.assertNotIn("中雨", content_s)
+
+        # Calm during morning rain, windy at dry night -> should NOT warn "降雨时段风偏大"
+        split_wind = make_day(rain_prob=0, rain_mm=0.0, gust=12.0)
+        split_wind.hourly[9].rain_prob = 70
+        split_wind.hourly[9].rain_mm = 1.0
+        split_wind.hourly[9].wind_gust = 12.0
+        split_wind.hourly[21].wind_gust = 35.0
+        _, content_w = renderer.render_morning_brief(split_wind, DEFAULT_THRESHOLDS)
+        self.assertNotIn("降雨时段风偏大", content_w)
+
+    def test_snapshot_encryption_roundtrip(self) -> None:
+        from cryptography.exceptions import InvalidTag
+
+        sample = {"date": "2026-11-29", "snapshots": {"abc123": {"afternoon": {"max_temp": 21.0}}}}
+        enc_text = cli.encrypt_snapshot_payload(sample, "super-secret-snapshot-key")
+        self.assertNotIn("abc123", enc_text)
+        self.assertNotIn("21.0", enc_text)
+        dec = cli.decrypt_snapshot_payload(enc_text, "super-secret-snapshot-key")
+        self.assertEqual(dec, sample)
+        with self.assertRaises(InvalidTag):
+            cli.decrypt_snapshot_payload(enc_text, "wrong-key")
+        with self.assertRaises(ValueError):
+            cli.decrypt_snapshot_payload(enc_text, None)
+
+    def test_cli_dry_run_no_snapshot_partial_failure_and_masked_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap_file = Path(tmpdir) / "snap.json"
+            cfg_file = Path(tmpdir) / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "active_location": "beijing",
+                        "timezone": "Asia/Shanghai",
+                        "locations": {
+                            "beijing": {"name": "北京", "lat": 39.9042, "lon": 116.4074},
+                            "shanghai": {"name": "上海", "lat": 31.2304, "lon": 121.4737},
+                        },
+                        "thresholds": DEFAULT_THRESHOLDS,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            b_bj = make_day(location_key="beijing", location_name="北京", lat=39.9042, lon=116.4074)
+            b_sh = make_day(location_key="shanghai", location_name="上海", lat=31.2304, lon=121.4737)
+
+            # 1. Dry-run must NEVER create snapshot file
+            with mock.patch.object(cli, "build_weather_bundle", return_value=b_bj):
+                rc = cli.main(["--config", str(cfg_file), "--mode", "morning", "--snapshot", str(snap_file), "--dry-run"])
+            self.assertEqual(rc, 0)
+            self.assertFalse(snap_file.exists())
+
+            # 2. Multi-location: loc1 succeeds, loc2 notify fails -> loc1 snapshot STILL persisted, exit 1
+            with (
+                mock.patch.object(cli, "build_weather_bundle", side_effect=[b_bj, b_sh]),
+                mock.patch.object(cli, "dispatch_notification", side_effect=["wxpusher", RuntimeError("boom")]),
+            ):
+                rc2 = cli.main(
+                    [
+                        "--config",
+                        str(cfg_file),
+                        "--mode",
+                        "morning",
+                        "--location",
+                        "beijing,shanghai",
+                        "--snapshot",
+                        str(snap_file),
+                        "--mask-logs",
+                    ]
+                )
+            self.assertEqual(rc2, 1)
+            self.assertTrue(snap_file.exists())
+            saved = json.loads(snap_file.read_text(encoding="utf-8"))
+            self.assertIn(b_bj.location_hash, saved["snapshots"])
+            self.assertNotIn(b_sh.location_hash, saved["snapshots"])
+
+            # 3. Masked config error must NOT leak raw LOCATIONS_JSON secret text
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.dict("os.environ", {"LOCATIONS_JSON": "secret-campus-broken-json"}, clear=False),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc3 = cli.main(["--config", str(cfg_file), "--mode", "morning", "--mask-logs"])
+            self.assertEqual(rc3, 1)
+            self.assertNotIn("secret-campus", stderr_buf.getvalue())
+            self.assertIn("stage=config", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

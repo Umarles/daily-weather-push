@@ -1,9 +1,9 @@
-name: Daily Weather Brief
+name: Daily Weather Push
 
 on:
   schedule:
-    # UTC 23:45 = Asia/Shanghai 07:45（早报，08:00 前送达）
-    - cron: "45 23 * * *"
+    # UTC 23:20 = Asia/Shanghai 07:20（早报，预留队列余量确保 08:00 前送达）
+    - cron: "20 23 * * *"
     # UTC 03:45 = Asia/Shanghai 11:45（午间复核，仅下午显著变盘补推）
     - cron: "45 3 * * *"
   workflow_dispatch:
@@ -18,7 +18,7 @@ on:
           - noon
           - auto
       dry_run:
-        description: "仅演练，不实际发送通知"
+        description: "仅演练，不发送通知、不写生产缓存"
         required: false
         default: false
         type: boolean
@@ -28,8 +28,11 @@ on:
         default: false
         type: boolean
 
+permissions:
+  contents: read
+
 concurrency:
-  group: weather-brief-${{ github.ref }}
+  group: daily-weather-push-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -39,6 +42,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Resolve run metadata
         id: meta
@@ -52,7 +57,7 @@ jobs:
 
           if [ -n "$INPUT_MODE" ] && [ "$INPUT_MODE" != "auto" ]; then
             MODE="$INPUT_MODE"
-          elif [ "$EVENT_SCHEDULE" = "45 23 * * *" ]; then
+          elif [ "$EVENT_SCHEDULE" = "20 23 * * *" ]; then
             MODE="morning"
           elif [ "$EVENT_SCHEDULE" = "45 3 * * *" ]; then
             MODE="noon"
@@ -66,12 +71,12 @@ jobs:
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
           echo "Resolved: today=$TODAY mode=$MODE"
 
-      - name: Ensure JWT crypto dependency (only when QWeather JWT is configured)
+      - name: Ensure crypto dependency (when QWeather JWT or SNAPSHOT_KEY is configured)
         shell: bash
         env:
-          HAS_JWT_KEY: ${{ secrets.QWEATHER_PRIVATE_KEY != '' }}
+          NEED_CRYPTO: ${{ secrets.QWEATHER_PRIVATE_KEY != '' || secrets.SNAPSHOT_KEY != '' }}
         run: |
-          if [ "$HAS_JWT_KEY" = "true" ]; then
+          if [ "$NEED_CRYPTO" = "true" ]; then
             python3 -c "import cryptography" 2>/dev/null || pip install --quiet -r requirements-jwt.txt
           fi
 
@@ -88,6 +93,7 @@ jobs:
         shell: bash
         env:
           MASK_LOGS: "true"
+          SNAPSHOT_KEY: ${{ secrets.SNAPSHOT_KEY }}
           NOTIFY_CHANNEL: ${{ secrets.NOTIFY_CHANNEL || vars.NOTIFY_CHANNEL }}
           WXPUSHER_APP_TOKEN: ${{ secrets.WXPUSHER_APP_TOKEN }}
           WXPUSHER_UID: ${{ secrets.WXPUSHER_UID }}
@@ -120,8 +126,8 @@ jobs:
           fi
           python3 weather_brief.py "${ARGS[@]}"
 
-      - name: Save morning snapshot (morning mode)
-        if: steps.meta.outputs.mode == 'morning' && hashFiles('state/morning_snapshot.json') != ''
+      - name: Save morning snapshot (morning production run only)
+        if: steps.meta.outputs.mode == 'morning' && inputs.dry_run != true && hashFiles('state/morning_snapshot.json') != ''
         uses: actions/cache/save@v5
         with:
           path: state/morning_snapshot.json
