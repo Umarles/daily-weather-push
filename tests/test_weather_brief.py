@@ -13,7 +13,7 @@ _SRC = str(Path(__file__).resolve().parent.parent / "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from weather_brief import analyzer, cli, config, notifiers, renderer, utils  # noqa: E402
+from weather_brief import analyzer, cli, config, notifiers, providers, renderer, utils  # noqa: E402
 from weather_brief.models import HourlyPoint, WarningItem, WeatherBundle  # noqa: E402
 from weather_brief.providers.open_meteo import adjust_uv_for_clouds  # noqa: E402
 from weather_brief.providers.qweather import generate_qweather_jwt, resolve_qweather_auth  # noqa: E402
@@ -379,6 +379,9 @@ class WeatherBriefTests(unittest.TestCase):
         adv = analyzer.clothing_advice(8.0, 25.0, 10.0)
         self.assertIn("早晚厚外套", adv)
         self.assertNotIn("短袖为主", adv)
+        # Cold morning with large diurnal swing should keep warm outer layer
+        self.assertIn("轻羽绒/厚外套", analyzer.clothing_advice(3.0, 14.0, 10.0))
+        self.assertIn("厚外套/防风夹克", analyzer.clothing_advice(6.0, 21.0, 10.0))
 
         # 45% probability with 0mm precipitation -> "备伞" instead of "零星小雨"
         prob_only = make_day(rain_prob=45, rain_mm=0.0, gust=15.0)
@@ -396,7 +399,7 @@ class WeatherBriefTests(unittest.TestCase):
         self.assertIn("降雪/雨夹雪", content_s)
         self.assertNotIn("中雨", content_s)
 
-        # Calm during morning rain, windy at dry night -> should NOT warn "降雨时段风偏大"
+        # Calm during morning rain, windy at dry night -> no rain-window wind warning, but still warn non-rain gust
         split_wind = make_day(rain_prob=0, rain_mm=0.0, gust=12.0)
         split_wind.hourly[9].rain_prob = 70
         split_wind.hourly[9].rain_mm = 1.0
@@ -404,6 +407,7 @@ class WeatherBriefTests(unittest.TestCase):
         split_wind.hourly[21].wind_gust = 35.0
         _, content_w = renderer.render_morning_brief(split_wind, DEFAULT_THRESHOLDS)
         self.assertNotIn("降雨时段风偏大", content_w)
+        self.assertIn("另有5级大风(@21点)注意防风", content_w)
 
     def test_snapshot_encryption_roundtrip(self) -> None:
         from cryptography.exceptions import InvalidTag
@@ -481,6 +485,73 @@ class WeatherBriefTests(unittest.TestCase):
             self.assertEqual(rc3, 1)
             self.assertNotIn("secret-campus", stderr_buf.getvalue())
             self.assertIn("stage=config", stderr_buf.getvalue())
+
+    def test_noon_rain_escalation_provider_masking_and_email_polish(self) -> None:
+        # 1. Morning light drizzle (45% / 0.2mm total) escalating to heavy afternoon rain (12mm total)
+        morning = make_day(rain_prob=0, rain_mm=0.0, gust=18, uv=2.0, feels=16)
+        morning.hourly[14].rain_prob = 45
+        morning.hourly[14].rain_mm = 0.2
+        snap = analyzer.build_snapshot(morning, DEFAULT_THRESHOLDS)
+
+        noon_mild = make_day(rain_prob=0, rain_mm=0.0, gust=18, uv=2.0, feels=16)
+        noon_mild.hourly[14].rain_prob = 50
+        noon_mild.hourly[14].rain_mm = 1.0
+        ok_mild, _, _ = analyzer.compare_noon_snapshot(snap, noon_mild, DEFAULT_THRESHOLDS)
+        self.assertFalse(ok_mild)
+
+        noon_heavy = make_day(rain_prob=0, rain_mm=0.0, gust=18, uv=2.0, feels=16)
+        noon_heavy.hourly[14].rain_prob = 90
+        noon_heavy.hourly[14].rain_mm = 12.0
+        ok_heavy, reasons_heavy, _ = analyzer.compare_noon_snapshot(snap, noon_heavy, DEFAULT_THRESHOLDS)
+        self.assertTrue(ok_heavy)
+        self.assertTrue(any("降雨明显加重" in r for r in reasons_heavy))
+
+        # 2. Provider warning under mask_logs=True must only emit whitelisted error type
+        om_pts = {p.hour: p for p in morning.hourly}
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(providers, "fetch_open_meteo", return_value=(om_pts, {}, {}, "06:30", "17:20")),
+            mock.patch.object(
+                providers,
+                "resolve_qweather_auth",
+                side_effect=RuntimeError("private-host.qweatherapi.com 30,114 secret-detail"),
+            ),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            bundle = providers.build_weather_bundle(
+                location_key="beijing",
+                loc_cfg={"name": "北京", "lat": 39.9042, "lon": 116.4074},
+                tz_name="Asia/Shanghai",
+                target_date="2026-11-29",
+                qweather_host="private-host.qweatherapi.com",
+                qweather_api_key="dummy",
+                mask_logs=True,
+            )
+        self.assertEqual(bundle.qweather_error, "RuntimeError")
+        self.assertIn("source=qweather stage=overlay fallback=open-meteo error=RuntimeError", stderr_buf.getvalue())
+        self.assertNotIn("private-host", stderr_buf.getvalue())
+        self.assertNotIn("secret-detail", stderr_buf.getvalue())
+
+        # 3. Email HTML renders inline code + clickable URLs, and SMTP splits multi-recipients
+        html_out = renderer.markdown_to_email_html(
+            "- 模式：`morning`\n- 链接：https://github.com/Umarles/daily-weather-push"
+        )
+        self.assertIn("<code ", html_out)
+        self.assertIn("href='https://github.com/Umarles/daily-weather-push'", html_out)
+
+        fake_server = mock.MagicMock()
+        fake_ctx = mock.MagicMock()
+        fake_ctx.__enter__.return_value = fake_server
+        with mock.patch("smtplib.SMTP_SSL", return_value=fake_ctx):
+            notifiers.send_email_smtp(
+                smtp_user="sender@qq.com",
+                smtp_pass="pass",
+                title="test",
+                content="body",
+                smtp_to="a@example.com, b@example.com; c@example.com",
+            )
+        fake_server.sendmail.assert_called_once()
+        self.assertEqual(fake_server.sendmail.call_args.args[1], ["a@example.com", "b@example.com", "c@example.com"])
 
 
 if __name__ == "__main__":

@@ -104,6 +104,15 @@ def render_morning_brief(
             wind_note = f"，⚠️降雨时段{gust_lv}级大风难打伞"
         elif rain_gust >= gust_warn:
             wind_note = f"，降雨时段风偏大({gust_lv}级)慎撑伞"
+            if sm["max_gust"] >= gust_severe:
+                all_lv = beaufort_level(sm["max_gust"])
+                wind_note += f"，另@{sm['max_gust_hour']}点达{all_lv}级大风"
+        elif sm["max_gust"] >= gust_severe:
+            all_lv = beaufort_level(sm["max_gust"])
+            wind_note = f"，⚠️全天另有{all_lv}级大风(@{sm['max_gust_hour']}点)注意防风"
+        elif sm["max_gust"] >= gust_warn:
+            all_lv = beaufort_level(sm["max_gust"])
+            wind_note = f"，另有{all_lv}级大风(@{sm['max_gust_hour']}点)注意防风"
         else:
             wind_note = ""
     else:
@@ -222,7 +231,18 @@ def render_noon_alert(
 
 def _inline_md_to_html(text: str) -> str:
     escaped = html.escape(text)
-    return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(
+        r"`([^`]+)`",
+        r"<code style='background:#f3f4f6;padding:1px 4px;border-radius:3px;font-size:12px;'>\1</code>",
+        escaped,
+    )
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(
+        r"(https?://[^\s<\"'，。；）】]+)",
+        r"<a href='\1' style='color:#2563eb;text-decoration:none;'>\1</a>",
+        escaped,
+    )
+    return escaped
 
 
 def markdown_to_email_html(md_text: str) -> str:

@@ -8,7 +8,7 @@ from typing import Any
 from weather_brief.models import WarningItem, WeatherBundle
 from weather_brief.providers.open_meteo import fetch_open_meteo
 from weather_brief.providers.qweather import fetch_qweather_overlay, resolve_qweather_auth
-from weather_brief.utils import aqi_category, compute_location_hash, sanitize_log_text
+from weather_brief.utils import aqi_category, compute_location_hash
 
 
 def build_weather_bundle(
@@ -82,8 +82,15 @@ def build_weather_bundle(
                     if "humidity" in patch:
                         pt.humidity = patch["humidity"]
         except Exception as exc:
-            qweather_error = sanitize_log_text(str(exc), mask_logs)
-            print(f"[warn] QWeather failed, falling back to Open-Meteo: {qweather_error}", file=sys.stderr)
+            if mask_logs:
+                qweather_error = type(exc).__name__
+                print(
+                    f"[warn] source=qweather stage=overlay fallback=open-meteo error={qweather_error}",
+                    file=sys.stderr,
+                )
+            else:
+                qweather_error = str(exc)
+                print(f"[warn] QWeather failed, falling back to Open-Meteo: {qweather_error}", file=sys.stderr)
 
     ordered = [om_points[h] for h in sorted(om_points.keys())]
     yesterday_ordered = [yesterday_points[h] for h in sorted(yesterday_points.keys())]

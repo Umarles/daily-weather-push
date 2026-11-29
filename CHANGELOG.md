@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.1 - 2026-11-29
+- 补齐午间降雨明显加重变盘检测（早报零星小雨恶化至中大雨时不再静默漏报）。
+- 修复有雨天漏报非降雨时段大风问题：降雨时段继续只按雨时风力判打伞，非雨时段达 5 级以上另附防风提示。
+- 统一 Provider 异常警告日志为白名单脱敏（`mask_logs=True` 下仅输出 `source/stage/error` 类型名），避免异常文本漏泄域名或坐标。
+- 优化大温差早冷场景穿衣建议，支持 `SMTP_TO` 逗号分隔多收件人及邮件 HTML 行内代码/链接渲染。
+- 修复多地点部分失败时跳过保存早报快照缓存的问题；`weather.yml` 改为从 `config.json` 读取时区计算缓存日期，并统一通过 `actions/setup-python@v6` 锁定 Python 3.12 环境。
+
 ## 2.1.0 - 2026-11-29
 - 仓库更名为 `daily-weather-push`，完善中英双语 SEO 与 Topics 指引。
 - 强化公开仓库隐私安全：CI 环境下默认强制脱敏、顶层异常白名单收口、工作流最小 `contents: read` 权限、可选 `SNAPSHOT_KEY`（AES-256-GCM 加密 Actions Cache）。

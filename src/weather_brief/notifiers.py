@@ -75,12 +75,16 @@ def send_email_smtp(
     host = smtp_host.strip() or infer_smtp_host(smtp_user)
     if not host:
         raise RuntimeError("Missing SMTP_HOST (could not infer from SMTP_USER).")
-    recipient = smtp_to.strip() or smtp_user.strip()
+    recipients = (
+        [r.strip() for r in re.split(r"[,;\s]+", smtp_to.strip()) if r.strip()]
+        if smtp_to.strip()
+        else [smtp_user.strip()]
+    )
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = Header(title, "utf-8")
     msg["From"] = smtp_user.strip()
-    msg["To"] = recipient
+    msg["To"] = ", ".join(recipients)
     msg.attach(MIMEText(content, "plain", "utf-8"))
     msg.attach(MIMEText(markdown_to_email_html(content), "html", "utf-8"))
 
@@ -89,11 +93,11 @@ def send_email_smtp(
         with smtplib.SMTP(host, smtp_port, timeout=HTTP_TIMEOUT) as server:
             server.starttls(context=tls_ctx)
             server.login(smtp_user.strip(), smtp_pass.strip())
-            server.sendmail(smtp_user.strip(), [recipient], msg.as_string())
+            server.sendmail(smtp_user.strip(), recipients, msg.as_string())
     else:
         with smtplib.SMTP_SSL(host, smtp_port, timeout=HTTP_TIMEOUT, context=tls_ctx) as server:
             server.login(smtp_user.strip(), smtp_pass.strip())
-            server.sendmail(smtp_user.strip(), [recipient], msg.as_string())
+            server.sendmail(smtp_user.strip(), recipients, msg.as_string())
 
 
 def resolve_notify_channel(env: dict[str, str] | None = None) -> str:

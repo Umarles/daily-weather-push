@@ -45,6 +45,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
       - name: Resolve run metadata
         id: meta
         shell: bash
@@ -52,8 +57,24 @@ jobs:
           EVENT_SCHEDULE: ${{ github.event.schedule }}
           INPUT_MODE: ${{ inputs.mode }}
         run: |
-          TODAY=$(TZ="Asia/Shanghai" date +%F)
-          HOUR=$(TZ="Asia/Shanghai" date +%H)
+          read -r TZ_NAME TODAY HOUR < <(python3 -c '
+          import json
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+
+          tz_name = "Asia/Shanghai"
+          try:
+              cfg = json.loads(Path("config.json").read_text(encoding="utf-8"))
+              tz_name = str(cfg.get("timezone") or tz_name).strip() or tz_name
+          except Exception:
+              pass
+          try:
+              now = datetime.now(ZoneInfo(tz_name))
+          except Exception:
+              now = datetime.now(timezone(timedelta(hours=8)))
+          print(tz_name, now.strftime("%Y-%m-%d"), now.strftime("%H"))
+          ')
 
           if [ -n "$INPUT_MODE" ] && [ "$INPUT_MODE" != "auto" ]; then
             MODE="$INPUT_MODE"
@@ -69,7 +90,7 @@ jobs:
 
           echo "today=$TODAY" >> "$GITHUB_OUTPUT"
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
-          echo "Resolved: today=$TODAY mode=$MODE"
+          echo "Resolved: tz=$TZ_NAME today=$TODAY mode=$MODE"
 
       - name: Ensure crypto dependency (when QWeather JWT or SNAPSHOT_KEY is configured)
         shell: bash
@@ -127,7 +148,7 @@ jobs:
           python3 weather_brief.py "${ARGS[@]}"
 
       - name: Save morning snapshot (morning production run only)
-        if: steps.meta.outputs.mode == 'morning' && inputs.dry_run != true && hashFiles('state/morning_snapshot.json') != ''
+        if: (success() || failure()) && steps.meta.outputs.mode == 'morning' && inputs.dry_run != true && hashFiles('state/morning_snapshot.json') != ''
         uses: actions/cache/save@v5
         with:
           path: state/morning_snapshot.json

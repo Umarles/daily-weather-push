@@ -123,6 +123,10 @@ def clothing_advice(min_feels: float, max_feels: float, swing_warn: float) -> st
         return f"早晚厚外套/卫衣，午后可脱至短袖（温差{swing}℃宜叠穿）"
     if min_feels <= 5 and max_feels >= 15:
         return f"早晚轻羽绒/厚外套，午后单穿卫衣（温差{swing}℃宜叠穿）"
+    if swing >= swing_warn and min_feels <= 8:
+        outer = "轻羽绒/厚外套" if min_feels <= 5 else "厚外套/防风夹克"
+        inner = "内搭长袖/卫衣" if max_feels <= 18 else "内搭薄长袖/短袖"
+        return f"早晚{outer}，午后{inner}（温差{swing}℃宜叠穿）"
 
     if max_feels <= 5:
         base = "羽绒服/厚棉服"
@@ -288,6 +292,8 @@ def compare_noon_snapshot(
     rain_prob_jump = int(diff_cfg.get("rain_prob_jump", 15))
     rain_prob_cross = int(diff_cfg.get("rain_prob_cross", 40))
     rain_mm_new = float(diff_cfg.get("rain_mm_new", 0.5))
+    rain_mm_escalate_min = float(diff_cfg.get("rain_mm_escalate_min", 5.0))
+    rain_mm_escalate_delta = float(diff_cfg.get("rain_mm_escalate_delta", 4.0))
     gust_cross = float(diff_cfg.get("gust_cross", 29))
     gust_jump = float(diff_cfg.get("gust_jump", 10))
     uv_cross = float(diff_cfg.get("uv_cross", 3.0))
@@ -318,10 +324,19 @@ def compare_noon_snapshot(
             and (aft_now["max_rain_prob"] - old_rain_prob) >= rain_prob_jump
         )
         rain_mm_appeared = old_rain_mm < 0.1 and aft_now["total_rain_mm"] >= rain_mm_new
+        rain_escalated = (
+            aft_now["total_rain_mm"] >= rain_mm_escalate_min
+            and (aft_now["total_rain_mm"] - old_rain_mm) >= rain_mm_escalate_delta
+        )
         if rain_crossed or rain_mm_appeared:
             reasons.append(
                 f"☔ **降雨风险上升**：{old_rain_prob}% → **{aft_now['max_rain_prob']}%**"
                 f"（{old_rain_mm:.1f} → **{aft_now['total_rain_mm']:.1f}mm**）"
+            )
+        elif rain_escalated:
+            reasons.append(
+                f"☔ **降雨明显加重**：{old_rain_mm:.1f} → **{aft_now['total_rain_mm']:.1f}mm**"
+                f"（概率 **{aft_now['max_rain_prob']}%**）"
             )
 
         gust_crossed = old_gust < gust_cross and aft_now["max_gust"] >= gust_cross

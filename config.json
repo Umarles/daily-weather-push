@@ -43,6 +43,8 @@
       "rain_prob_jump": 15,
       "rain_prob_cross": 40,
       "rain_mm_new": 0.5,
+      "rain_mm_escalate_min": 5.0,
+      "rain_mm_escalate_delta": 4.0,
       "gust_cross": 29,
       "gust_jump": 10,
       "uv_cross": 3.0,

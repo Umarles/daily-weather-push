@@ -17,7 +17,7 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment]
 
-USER_AGENT = "daily-weather-push/2.1 (+https://github.com)"
+USER_AGENT = "daily-weather-push/2.1.1 (+https://github.com)"
 HTTP_TIMEOUT = 15
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
 

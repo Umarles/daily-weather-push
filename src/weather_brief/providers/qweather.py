@@ -10,7 +10,7 @@ import urllib.parse
 from typing import Any
 
 from weather_brief.models import WarningItem
-from weather_brief.utils import aqi_category, http_get_json, safe_float, safe_int, sanitize_log_text
+from weather_brief.utils import aqi_category, http_get_json, safe_float, safe_int
 
 
 def _b64url(data: bytes) -> str:
@@ -149,10 +149,10 @@ def fetch_qweather_overlay(
                     )
                 )
     except Exception as exc:
-        print(
-            f"[warn] QWeather warning fetch failed: {sanitize_log_text(str(exc), mask_logs)}",
-            file=sys.stderr,
-        )
+        if mask_logs:
+            print(f"[warn] source=qweather stage=warning error={type(exc).__name__}", file=sys.stderr)
+        else:
+            print(f"[warn] QWeather warning fetch failed: {exc}", file=sys.stderr)
 
     aqi_val: int | None = None
     aqi_cat: str | None = None
@@ -178,9 +178,9 @@ def fetch_qweather_overlay(
                 aqi_val = safe_int(aq_v7["now"].get("aqi"))
                 aqi_cat = str(aq_v7["now"].get("category") or aqi_category(aqi_val))
         except Exception as exc:
-            print(
-                f"[warn] QWeather air quality fetch failed: {sanitize_log_text(str(exc), mask_logs)}",
-                file=sys.stderr,
-            )
+            if mask_logs:
+                print(f"[warn] source=qweather stage=air_quality error={type(exc).__name__}", file=sys.stderr)
+            else:
+                print(f"[warn] QWeather air quality fetch failed: {exc}", file=sys.stderr)
 
     return hourly_overlay, warnings, (aqi_val, aqi_cat)
