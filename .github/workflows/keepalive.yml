@@ -1,0 +1,30 @@
+name: Monthly Keepalive
+
+on:
+  schedule:
+    # 每月 1 号北京时间 10:00（UTC 02:00）防 60 天无提交停用定时任务
+    - cron: "0 2 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Touch keepalive stamp
+        shell: bash
+        run: |
+          TZ="Asia/Shanghai" date "+%Y-%m-%d %H:%M:%S %z" > .keepalive
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .keepalive
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: monthly keepalive [skip ci]"
+            git push
+          fi

@@ -1,0 +1,40 @@
+{
+  "active_location": "beijing",
+  "timezone": "Asia/Shanghai",
+  "locations": {
+    "beijing": {
+      "name": "北京",
+      "lat": 39.9042,
+      "lon": 116.4074
+    },
+    "shanghai": {
+      "name": "上海",
+      "lat": 31.2304,
+      "lon": 121.4737
+    }
+  },
+  "thresholds": {
+    "day_start_hour": 8,
+    "day_end_hour": 23,
+    "afternoon_start_hour": 12,
+    "rain_prob_min": 40,
+    "rain_mm_min": 0.1,
+    "gust_umbrella_warn": 29,
+    "gust_severe": 39,
+    "uv_sunscreen_min": 3.0,
+    "temp_swing_layer_warn": 10.0,
+    "run_start_hour": 17,
+    "run_end_hour": 22,
+    "run_aqi_good": 100,
+    "run_aqi_bad": 150,
+    "noon_diff": {
+      "rain_prob_jump": 20,
+      "rain_prob_cross": 40,
+      "rain_mm_new": 0.5,
+      "gust_cross": 29,
+      "gust_jump": 10,
+      "uv_cross": 3.0,
+      "feels_drop": 4.0
+    }
+  }
+}

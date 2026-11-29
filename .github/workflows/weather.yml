@@ -1,0 +1,120 @@
+name: Daily Weather Brief
+
+on:
+  schedule:
+    # UTC 23:45 = Asia/Shanghai 07:45（早报，08:00 前送达）
+    - cron: "45 23 * * *"
+    # UTC 03:45 = Asia/Shanghai 11:45（午间复核，仅下午显著变盘补推）
+    - cron: "45 3 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "运行模式（morning / noon / auto）"
+        required: false
+        default: "morning"
+        type: choice
+        options:
+          - morning
+          - noon
+          - auto
+      dry_run:
+        description: "仅演练，不实际发微信"
+        required: false
+        default: false
+        type: boolean
+      force_push:
+        description: "午间模式无变盘时也强制推送（测试用）"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: weather-brief-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  brief:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve run metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          INPUT_MODE: ${{ inputs.mode }}
+        run: |
+          TODAY=$(TZ="Asia/Shanghai" date +%F)
+          HOUR=$(TZ="Asia/Shanghai" date +%H)
+
+          if [ -n "$INPUT_MODE" ] && [ "$INPUT_MODE" != "auto" ]; then
+            MODE="$INPUT_MODE"
+          elif [ "$EVENT_SCHEDULE" = "45 23 * * *" ]; then
+            MODE="morning"
+          elif [ "$EVENT_SCHEDULE" = "45 3 * * *" ]; then
+            MODE="noon"
+          elif [ $((10#$HOUR)) -lt 11 ]; then
+            MODE="morning"
+          else
+            MODE="noon"
+          fi
+
+          echo "today=$TODAY" >> "$GITHUB_OUTPUT"
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "Resolved: today=$TODAY mode=$MODE"
+
+      - name: Ensure JWT crypto dependency (only when QWeather JWT is configured)
+        shell: bash
+        env:
+          HAS_JWT_KEY: ${{ secrets.QWEATHER_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$HAS_JWT_KEY" = "true" ]; then
+            python3 -c "import cryptography" 2>/dev/null || pip install --quiet -r requirements-jwt.txt
+          fi
+
+      - name: Restore morning snapshot (noon mode)
+        if: steps.meta.outputs.mode == 'noon'
+        uses: actions/cache/restore@v4
+        with:
+          path: state/morning_snapshot.json
+          key: weather-snapshot-${{ steps.meta.outputs.today }}-latest
+          restore-keys: |
+            weather-snapshot-${{ steps.meta.outputs.today }}-
+
+      - name: Run weather briefing
+        shell: bash
+        env:
+          MASK_LOGS: "true"
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          QWEATHER_API_HOST: ${{ secrets.QWEATHER_API_HOST }}
+          QWEATHER_PROJECT_ID: ${{ secrets.QWEATHER_PROJECT_ID }}
+          QWEATHER_KEY_ID: ${{ secrets.QWEATHER_KEY_ID }}
+          QWEATHER_PRIVATE_KEY: ${{ secrets.QWEATHER_PRIVATE_KEY }}
+          QWEATHER_API_KEY: ${{ secrets.QWEATHER_API_KEY }}
+          LOCATIONS_JSON: ${{ secrets.LOCATIONS_JSON }}
+          ACTIVE_LOCATION: ${{ secrets.ACTIVE_LOCATION || vars.ACTIVE_LOCATION }}
+          LOCATION_NAME: ${{ secrets.LOCATION_NAME }}
+          LOCATION_LAT: ${{ secrets.LOCATION_LAT }}
+          LOCATION_LON: ${{ secrets.LOCATION_LON }}
+          RUN_MODE: ${{ steps.meta.outputs.mode }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          FORCE_PUSH: ${{ inputs.force_push }}
+        run: |
+          ARGS=(--mode "$RUN_MODE" --snapshot state/morning_snapshot.json --mask-logs)
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          if [ "$FORCE_PUSH" = "true" ]; then
+            ARGS+=(--force-push)
+          fi
+          python3 weather_brief.py "${ARGS[@]}"
+
+      - name: Save morning snapshot (morning mode)
+        if: steps.meta.outputs.mode == 'morning' && hashFiles('state/morning_snapshot.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state/morning_snapshot.json
+          key: weather-snapshot-${{ steps.meta.outputs.today }}-${{ github.run_id }}
