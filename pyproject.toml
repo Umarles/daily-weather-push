@@ -1,6 +1,6 @@
 [project]
 name = "daily-weather-push"
-version = "2.1.1"
+version = "2.2.0"
 description = "Mobile-first daily weather push via GitHub Actions: rain/UV/clothing/running advice + midday diff alerts"
 readme = "README.md"
 license = { file = "LICENSE" }

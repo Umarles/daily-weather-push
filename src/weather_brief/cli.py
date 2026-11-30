@@ -16,7 +16,7 @@ from weather_brief.config import load_config, resolve_features, resolve_location
 from weather_brief.notifiers import dispatch_notification, send_failure_alert
 from weather_brief.providers import build_weather_bundle
 from weather_brief.renderer import render_morning_brief, render_noon_alert
-from weather_brief.utils import get_local_now, is_truthy, sanitize_log_text
+from weather_brief.utils import compute_location_hash, get_local_now, is_truthy, sanitize_log_text
 
 
 def encrypt_snapshot_payload(payload: dict[str, Any], secret_key: str) -> str:
@@ -135,13 +135,32 @@ def _run(args: argparse.Namespace, mask_logs: bool) -> int:
     snapshot_key = os.environ.get("SNAPSHOT_KEY", "").strip() or None
 
     snapshot_path = Path(args.snapshot)
-    snapshot_store = _load_snapshot_store(snapshot_path, mask_logs, snapshot_key) if mode == "noon" else {}
-    saved_snapshots: dict[str, dict[str, Any]] = {}
+    need_existing_snap = mode == "noon" or (mode == "morning" and args.skip_if_sent and not args.dry_run)
+    snapshot_store = _load_snapshot_store(snapshot_path, mask_logs, snapshot_key) if need_existing_snap else {}
+    saved_snapshots: dict[str, dict[str, Any]] = (
+        {k: v for k, v in snapshot_store.items() if v.get("date") == today_str}
+        if mode == "morning" and args.skip_if_sent and not args.dry_run
+        else {}
+    )
     failed_count = 0
 
     for idx, (loc_key, loc_cfg) in enumerate(target_locations, start=1):
         stage = "fetch"
         try:
+            if mode == "morning" and args.skip_if_sent and not args.force_push and not args.dry_run:
+                loc_hash = compute_location_hash(loc_key, float(loc_cfg["lat"]), float(loc_cfg["lon"]))
+                existing = snapshot_store.get(loc_hash)
+                if existing is not None and existing.get("date") == today_str:
+                    saved_snapshots[loc_hash] = existing
+                    if mask_logs:
+                        print(
+                            f"[info] idx={idx}/{len(target_locations)} date={today_str} mode=morning "
+                            "push=skipped reason=already_sent_today"
+                        )
+                    else:
+                        print(f"[info] 早报已推送过（{today_str} {loc_cfg['name']}），跳过重复发送。")
+                    continue
+
             bundle = build_weather_bundle(
                 location_key=loc_key,
                 loc_cfg=loc_cfg,
@@ -235,7 +254,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--location", default="", help="Override active location key(s), comma-separated")
     parser.add_argument("--snapshot", default="state/morning_snapshot.json", help="Morning snapshot JSON path")
     parser.add_argument("--dry-run", action="store_true", help="Print briefing without sending notification or writing cache")
-    parser.add_argument("--force-push", action="store_true", help="In noon mode, push even if no major change")
+    parser.add_argument("--force-push", action="store_true", help="In noon mode, push even if no major change; in morning mode, ignore --skip-if-sent")
+    parser.add_argument(
+        "--skip-if-sent",
+        action="store_true",
+        help="In morning mode, skip locations that already have a valid snapshot for today",
+    )
     parser.add_argument(
         "--mask-logs",
         action="store_true",

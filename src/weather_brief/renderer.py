@@ -10,6 +10,7 @@ from weather_brief.analyzer import (
     classify_rain_intensity,
     clothing_advice,
     evaluate_humidity_tips,
+    evaluate_moisturizing,
     evaluate_running,
     evaluate_tomorrow_alert,
     format_yesterday_delta,
@@ -65,6 +66,7 @@ def render_morning_brief(
     gust_warn = float(thresholds.get("gust_umbrella_warn", 29))
     gust_severe = float(thresholds.get("gust_severe", 39))
     uv_min = float(thresholds.get("uv_sunscreen_min", 3.0))
+    uv_tan_min = float(thresholds.get("uv_tanning_min", 2.0))
     swing_warn = float(thresholds.get("temp_swing_layer_warn", 10.0))
 
     day_pts = select_hours(bundle.hourly, day_start, day_end)
@@ -74,6 +76,8 @@ def render_morning_brief(
     rain_hours = [p.hour for p in rain_pts]
     uv_pts = [p for p in day_pts if p.uv_index >= uv_min]
     uv_hours = [p.hour for p in uv_pts]
+    uv_mild_pts = [p for p in day_pts if uv_tan_min <= p.uv_index < uv_min] if uv_tan_min < uv_min else []
+    uv_mild_hours = [p.hour for p in uv_mild_pts]
     has_rain = bool(rain_pts)
 
     if has_rain:
@@ -137,7 +141,23 @@ def render_morning_brief(
         else:
             sun_umbrella_advice = "**可打伞防晒**"
         uv_full = f"**需防晒** {uv_range}（峰值**{sm['max_uv']:.1f}**@{sm['max_uv_hour']}点），{sun_umbrella_advice}"
+        if uv_mild_pts:
+            mild_range = format_hour_ranges(uv_mild_hours, compact=True)
+            mild_max_gust = max(p.wind_gust for p in uv_mild_pts)
+            mild_action = "建议涂防晒" if mild_max_gust >= gust_warn else "可打伞/涂防晒"
+            uv_full += f"；另{mild_range}防晒黑{mild_action}"
         title_uv = f"防晒(UV{sm['max_uv']:.0f})"
+    elif uv_mild_pts:
+        mild_range = format_hour_ranges(uv_mild_hours, compact=True)
+        mild_max_gust = max(p.wind_gust for p in uv_mild_pts)
+        if mild_max_gust >= gust_severe:
+            mild_action = "风太大难打伞，防晒黑建议涂防晒/戴帽"
+        elif mild_max_gust >= gust_warn:
+            mild_action = "风偏大难打伞，防晒黑建议涂防晒"
+        else:
+            mild_action = "户外久待防晒黑**可打伞**/涂防晒"
+        uv_full = f"防晒伤免涂（峰值**{sm['max_uv']:.1f}**@{sm['max_uv_hour']}点），{mild_range}{mild_action}"
+        title_uv = "轻防晒"
     else:
         uv_full = f"无需防晒（最高{sm['max_uv']:.1f}）"
         title_uv = "免防晒"
@@ -169,8 +189,10 @@ def render_morning_brief(
     decision_lines = [
         f"- ☔ **降雨**：{umbrella_full}",
         f"- ☀️ **防晒**：{uv_full}",
-        f"- 🧥 **穿衣**：{cloth_full}",
     ]
+    if feat["show_moisturizing"]:
+        decision_lines.append(f"- 💧 **保湿**：{evaluate_moisturizing(sm, thresholds)}")
+    decision_lines.append(f"- 🧥 **穿衣**：{cloth_full}")
     if feat["show_running"]:
         decision_lines.append(f"- 🏃 **跑步**：{evaluate_running(bundle, thresholds)}")
     if feat["show_tomorrow_alert"]:

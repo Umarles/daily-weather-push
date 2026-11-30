@@ -6,7 +6,7 @@ import hashlib
 from typing import Any
 
 from weather_brief.models import HourlyPoint, WarningItem, WeatherBundle
-from weather_brief.utils import aqi_category, beaufort_level, fmt_int, format_hour_ranges
+from weather_brief.utils import aqi_category, beaufort_level, compute_dew_point, fmt_int, format_hour_ranges
 
 
 def select_hours(hourly: list[HourlyPoint], start_h: int, end_h: int) -> list[HourlyPoint]:
@@ -33,6 +33,8 @@ def summarize_period(points: list[HourlyPoint]) -> dict[str, Any]:
             "avg_humidity": None,
             "min_humidity": None,
             "max_humidity": None,
+            "avg_dew_point": None,
+            "min_dew_point": None,
             "max_aqi": None,
             "main_weather": "-",
         }
@@ -41,6 +43,7 @@ def summarize_period(points: list[HourlyPoint]) -> dict[str, Any]:
     max_rain_pt = max(points, key=lambda p: (p.rain_mm, p.rain_prob))
     aqis = [p.cn_aqi for p in points if p.cn_aqi is not None]
     hums = [p.humidity for p in points if p.humidity is not None]
+    dew_pts = [compute_dew_point(p.temp, p.humidity) for p in points if p.humidity is not None]
 
     rainy_texts = [p.weather_text for p in points if any(k in p.weather_text for k in ("雨", "雪", "雷", "雹"))]
     if rainy_texts:
@@ -67,6 +70,8 @@ def summarize_period(points: list[HourlyPoint]) -> dict[str, Any]:
         "avg_humidity": round(sum(hums) / len(hums)) if hums else None,
         "min_humidity": min(hums) if hums else None,
         "max_humidity": max(hums) if hums else None,
+        "avg_dew_point": round(sum(dew_pts) / len(dew_pts), 1) if dew_pts else None,
+        "min_dew_point": round(min(dew_pts), 1) if dew_pts else None,
         "max_aqi": max(aqis) if aqis else None,
         "main_weather": main_weather,
     }
@@ -87,9 +92,8 @@ def evaluate_humidity_tips(
     sm: dict[str, Any],
     has_rain: bool,
 ) -> tuple[str | None, list[str]]:
-    """Return (clothing comfort tag like '湿冷'/'闷热', concise footer tags for drying & moisturizing)."""
+    """Return (clothing comfort tag like '湿冷'/'闷热', concise footer tags for outdoor drying)."""
     avg_hum = sm.get("avg_humidity")
-    min_hum = sm.get("min_humidity")
     if avg_hum is None:
         return None, []
 
@@ -108,12 +112,69 @@ def evaluate_humidity_tips(
     elif avg_hum <= 65:
         tips.append("宜晾晒")
 
-    if (min_hum is not None and min_hum <= 35) or avg_hum <= 42:
-        tips.append("偏干注意保湿")
-    elif avg_hum <= 55 and max_feels <= 15:
-        tips.append("微干可润肤")
-
     return comfort_tag, tips
+
+
+def evaluate_moisturizing(
+    sm: dict[str, Any],
+    thresholds: dict[str, Any] | None = None,
+) -> str:
+    """Return a 4-tier daily moisturizing intensity recommendation based on dew point, RH, cold, and wind."""
+    avg_hum = sm.get("avg_humidity")
+    min_hum = sm.get("min_humidity")
+    avg_dp = sm.get("avg_dew_point")
+    if avg_hum is None or avg_dp is None:
+        return "湿度数据缺失，按日常习惯保湿"
+
+    cfg = thresholds or {}
+    gust_warn = float(cfg.get("gust_umbrella_warn", 29))
+    min_feels = float(sm["min_feels"])
+    max_feels = float(sm["max_feels"])
+    max_gust = float(sm["max_gust"])
+    windy = max_gust >= gust_warn
+    wind_tag = f"{beaufort_level(max_gust)}级风" if windy else ""
+
+    is_heavy = (
+        avg_dp <= -5.0
+        or avg_hum <= 30
+        or (min_hum is not None and min_hum <= 22)
+        or (
+            (avg_dp <= 0.0 or avg_hum <= 40 or (min_hum is not None and min_hum <= 32))
+            and (windy or min_feels <= 2.0)
+        )
+    )
+    if is_heavy:
+        if avg_hum <= 35 or (min_hum is not None and min_hum <= 25):
+            cause = "干冷" if max_feels <= 15 else "空气很干"
+        else:
+            cause = "低温低露点"
+        cause_full = f"{cause}+{wind_tag}" if wind_tag else cause
+        return f"**重点保湿**（{cause_full}，建议厚涂乳液或叠加面霜+护唇）"
+
+    is_enhanced = (
+        avg_dp <= 4.0
+        or avg_hum <= 45
+        or (min_hum is not None and min_hum <= 35)
+        or (avg_hum <= 55 and (windy or max_feels <= 15.0))
+    )
+    if is_enhanced:
+        if avg_hum <= 45 or (min_hum is not None and min_hum <= 35):
+            cause = "空气偏干" if avg_hum <= 45 else "午后偏干"
+        elif avg_dp <= 4.0:
+            cause = "低温含水量低"
+        else:
+            cause = "微干偏凉"
+        cause_full = f"{cause}+{wind_tag}" if wind_tag else cause
+        return f"**加强保湿**（{cause_full}，建议偏厚涂乳液，留意两颊与唇周）"
+
+    is_light = avg_dp >= 18.0 or (avg_hum >= 72 and max_feels >= 24.0)
+    if is_light:
+        cause = "湿热易出油" if max_feels >= 27.0 else "空气湿润"
+        return f"**清爽保湿**（{cause}，建议薄涂轻薄乳液/凝露，减少黏腻）"
+
+    if min_hum is not None and min_hum <= 40:
+        return "**常规保湿**（整体适中、午后略干，正常涂乳液即可）"
+    return "**常规保湿**（温湿度适中，正常薄涂乳液即可）"
 
 
 def clothing_advice(min_feels: float, max_feels: float, swing_warn: float) -> str:

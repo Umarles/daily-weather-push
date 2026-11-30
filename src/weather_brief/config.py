@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_FEATURES: dict[str, bool] = {
+    "show_moisturizing": True,
     "show_running": True,
     "show_aqi": True,
     "show_yesterday_diff": True,

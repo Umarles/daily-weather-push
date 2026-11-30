@@ -2,6 +2,7 @@
   "active_location": "beijing",
   "timezone": "Asia/Shanghai",
   "features": {
+    "show_moisturizing": true,
     "show_running": true,
     "show_aqi": true,
     "show_yesterday_diff": true,
@@ -29,6 +30,7 @@
     "gust_umbrella_warn": 29,
     "gust_severe": 39,
     "uv_sunscreen_min": 3.0,
+    "uv_tanning_min": 2.0,
     "temp_swing_layer_warn": 10.0,
     "run_start_hour": 17,
     "run_end_hour": 22,

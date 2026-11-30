@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import math
 import re
 import time
 import urllib.error
@@ -17,7 +18,7 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment]
 
-USER_AGENT = "daily-weather-push/2.1.1 (+https://github.com)"
+USER_AGENT = "daily-weather-push/2.2.0 (+https://github.com)"
 HTTP_TIMEOUT = 15
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
 
@@ -142,6 +143,14 @@ def http_post_json(
                 time.sleep(backoff_base * (2**attempt))
                 continue
             raise
+
+
+def compute_dew_point(temp_c: float, rh_pct: float) -> float:
+    """Compute dew point (°C) via Magnus formula from air temperature and relative humidity."""
+    rh = max(1.0, min(100.0, float(rh_pct)))
+    temp = float(temp_c)
+    gamma = (17.625 * temp) / (243.04 + temp) + math.log(rh / 100.0)
+    return round((243.04 * gamma) / (17.625 - gamma), 1)
 
 
 def beaufort_level(kmh: float) -> int:

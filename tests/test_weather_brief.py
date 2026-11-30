@@ -82,6 +82,7 @@ DEFAULT_THRESHOLDS = {
     "gust_umbrella_warn": 29,
     "gust_severe": 39,
     "uv_sunscreen_min": 3.0,
+    "uv_tanning_min": 2.0,
     "temp_swing_layer_warn": 10.0,
     "run_start_hour": 17,
     "run_end_hour": 22,
@@ -133,7 +134,9 @@ class WeatherBriefTests(unittest.TestCase):
         self.assertIn("不建议打伞防晒", content)
         self.assertNotIn("km/h", content)
         self.assertIn("17:20日落", content)
-        self.assertIn("宜晾晒/偏干注意保湿", content)
+        self.assertIn("💧 **保湿**", content)
+        self.assertIn("湿度34%(宜晾晒)", content)
+        self.assertNotIn("偏干注意保湿", content)
         self.assertIn("| 时段 | 温/体感 | UV/雨 |", content)
 
         calm_uv = make_day(uv=3.6, gust=22.0, rain_prob=0)
@@ -320,6 +323,7 @@ class WeatherBriefTests(unittest.TestCase):
             today,
             DEFAULT_THRESHOLDS,
             features={
+                "show_moisturizing": False,
                 "show_running": False,
                 "show_aqi": False,
                 "show_yesterday_diff": False,
@@ -327,6 +331,7 @@ class WeatherBriefTests(unittest.TestCase):
                 "show_humidity_tips": False,
             },
         )
+        self.assertNotIn("保湿", slim)
         self.assertNotIn("跑步", slim)
         self.assertNotIn("AQI", slim)
         self.assertNotIn("比昨", slim)
@@ -552,6 +557,187 @@ class WeatherBriefTests(unittest.TestCase):
             )
         fake_server.sendmail.assert_called_once()
         self.assertEqual(fake_server.sendmail.call_args.args[1], ["a@example.com", "b@example.com", "c@example.com"])
+
+    def test_dew_point_and_four_tier_moisturizing(self) -> None:
+        self.assertAlmostEqual(utils.compute_dew_point(20.0, 50.0), 9.3, places=1)
+        self.assertAlmostEqual(utils.compute_dew_point(5.0, 75.0), 0.9, places=1)
+        self.assertAlmostEqual(utils.compute_dew_point(28.0, 75.0), 23.2, places=1)
+
+        # Tier 4: Heavy (dry cold + strong wind)
+        heavy_day = make_day(temp=2.0, feels=-2.0, humidity=28, gust=36.0)
+        _, heavy_content = renderer.render_morning_brief(heavy_day, DEFAULT_THRESHOLDS)
+        self.assertIn("**重点保湿**", heavy_content)
+        self.assertIn("5级风", heavy_content)
+
+        # Tier 3: Enhanced (southern wet-cold: high RH 75% but low dew point ~0.9C!)
+        wet_cold = make_day(temp=5.0, feels=3.0, humidity=75, gust=18.0)
+        _, wet_cold_content = renderer.render_morning_brief(wet_cold, DEFAULT_THRESHOLDS)
+        self.assertIn("**加强保湿**", wet_cold_content)
+        self.assertIn("低温含水量低", wet_cold_content)
+
+        # Tier 2: Standard (mild comfortable day)
+        mild_day = make_day(temp=19.0, feels=19.0, humidity=55, gust=15.0)
+        _, mild_content = renderer.render_morning_brief(mild_day, DEFAULT_THRESHOLDS)
+        self.assertIn("**常规保湿**", mild_content)
+
+        # Tier 1: Light (hot humid summer)
+        humid_summer = make_day(temp=30.0, feels=33.0, humidity=75, gust=12.0)
+        _, summer_content = renderer.render_morning_brief(humid_summer, DEFAULT_THRESHOLDS)
+        self.assertIn("**清爽保湿**", summer_content)
+        self.assertIn("湿热易出油", summer_content)
+
+    def test_two_tier_uv_sunscreen_and_tanning_advice(self) -> None:
+        # Both >= 3.0 core hours (11-14) and 2.0-2.9 tanning hours (10, 14)
+        mixed = make_day(uv=0.2, gust=18.0)
+        for h, val in [(10, 2.4), (11, 3.4), (12, 3.8), (13, 3.4), (14, 2.4), (15, 1.2)]:
+            mixed.hourly[h].uv_index = val
+        title, content = renderer.render_morning_brief(mixed, DEFAULT_THRESHOLDS)
+        self.assertIn("防晒(UV4)", title)
+        self.assertIn("**需防晒** 11–14点", content)
+        self.assertIn("另10–11点、14–15点防晒黑可打伞/涂防晒", content)
+
+        # Peak between 2.0 and 2.9 only -> light tanning reminder
+        mild_uv = make_day(uv=0.2, gust=16.0)
+        for h, val in [(11, 2.2), (12, 2.6), (13, 2.3)]:
+            mild_uv.hourly[h].uv_index = val
+        title_m, content_m = renderer.render_morning_brief(mild_uv, DEFAULT_THRESHOLDS)
+        self.assertIn("轻防晒", title_m)
+        self.assertIn("防晒伤免涂", content_m)
+        self.assertIn("11–14点", content_m)
+        self.assertIn("可打伞", content_m)
+
+        # Windy mild UV -> recommend sunscreen instead of umbrella
+        windy_mild = make_day(uv=0.2, gust=32.0)
+        windy_mild.hourly[12].uv_index = 2.5
+        _, content_wm = renderer.render_morning_brief(windy_mild, DEFAULT_THRESHOLDS)
+        self.assertIn("风偏大难打伞", content_wm)
+
+    def test_cli_morning_skip_if_sent_dedup_and_partial_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap_file = Path(tmpdir) / "snap.json"
+            cfg_file = Path(tmpdir) / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "active_location": "beijing",
+                        "timezone": "Asia/Shanghai",
+                        "locations": {
+                            "beijing": {"name": "北京", "lat": 39.9042, "lon": 116.4074},
+                            "shanghai": {"name": "上海", "lat": 31.2304, "lon": 121.4737},
+                        },
+                        "thresholds": DEFAULT_THRESHOLDS,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_now = mock.MagicMock()
+            fake_now.strftime.return_value = "2026-11-30"
+            fake_now.hour = 7
+            b_bj = make_day(location_key="beijing", location_name="北京", lat=39.9042, lon=116.4074)
+            b_bj.date_str = "2026-11-30"
+            b_sh = make_day(location_key="shanghai", location_name="上海", lat=31.2304, lon=121.4737)
+            b_sh.date_str = "2026-11-30"
+
+            with mock.patch.object(cli, "get_local_now", return_value=fake_now):
+                # 1. First morning run sends and persists encrypted snapshot
+                with (
+                    mock.patch.dict("os.environ", {"SNAPSHOT_KEY": "test-dedup-key"}, clear=False),
+                    mock.patch.object(cli, "build_weather_bundle", return_value=b_bj),
+                    mock.patch.object(cli, "dispatch_notification", return_value="wxpusher") as m_send,
+                ):
+                    rc1 = cli.main(
+                        [
+                            "--config",
+                            str(cfg_file),
+                            "--mode",
+                            "morning",
+                            "--snapshot",
+                            str(snap_file),
+                            "--skip-if-sent",
+                            "--mask-logs",
+                        ]
+                    )
+                self.assertEqual(rc1, 0)
+                self.assertEqual(m_send.call_count, 1)
+                snap_bytes_before = snap_file.read_bytes()
+
+                # 2. Second morning run with --skip-if-sent skips fetch & notify, leaving snapshot untouched
+                stdout_buf = io.StringIO()
+                with (
+                    mock.patch.dict("os.environ", {"SNAPSHOT_KEY": "test-dedup-key"}, clear=False),
+                    mock.patch.object(cli, "build_weather_bundle") as m_fetch2,
+                    mock.patch.object(cli, "dispatch_notification") as m_send2,
+                    contextlib.redirect_stdout(stdout_buf),
+                ):
+                    rc2 = cli.main(
+                        [
+                            "--config",
+                            str(cfg_file),
+                            "--mode",
+                            "morning",
+                            "--snapshot",
+                            str(snap_file),
+                            "--skip-if-sent",
+                            "--mask-logs",
+                        ]
+                    )
+                self.assertEqual(rc2, 0)
+                m_fetch2.assert_not_called()
+                m_send2.assert_not_called()
+                self.assertIn("reason=already_sent_today", stdout_buf.getvalue())
+                self.assertEqual(snap_file.read_bytes(), snap_bytes_before)
+
+                # 3. --force-push overrides --skip-if-sent
+                with (
+                    mock.patch.dict("os.environ", {"SNAPSHOT_KEY": "test-dedup-key"}, clear=False),
+                    mock.patch.object(cli, "build_weather_bundle", return_value=b_bj),
+                    mock.patch.object(cli, "dispatch_notification", return_value="wxpusher") as m_send3,
+                ):
+                    rc3 = cli.main(
+                        [
+                            "--config",
+                            str(cfg_file),
+                            "--mode",
+                            "morning",
+                            "--snapshot",
+                            str(snap_file),
+                            "--skip-if-sent",
+                            "--force-push",
+                        ]
+                    )
+                self.assertEqual(rc3, 0)
+                self.assertEqual(m_send3.call_count, 1)
+
+                # 4. Multi-location partial recovery (loc2 already sent, loc1 missing -> keep BOTH in snapshot)
+                snap_file2 = Path(tmpdir) / "snap_multi.json"
+                cli._save_snapshot_store(
+                    snap_file2,
+                    "2026-11-30",
+                    {b_sh.location_hash: analyzer.build_snapshot(b_sh, DEFAULT_THRESHOLDS)},
+                )
+                with (
+                    mock.patch.object(cli, "build_weather_bundle", return_value=b_bj) as m_fetch4,
+                    mock.patch.object(cli, "dispatch_notification", return_value="wxpusher") as m_send4,
+                ):
+                    rc4 = cli.main(
+                        [
+                            "--config",
+                            str(cfg_file),
+                            "--mode",
+                            "morning",
+                            "--location",
+                            "beijing,shanghai",
+                            "--snapshot",
+                            str(snap_file2),
+                            "--skip-if-sent",
+                        ]
+                    )
+                self.assertEqual(rc4, 0)
+                self.assertEqual(m_fetch4.call_count, 1)
+                self.assertEqual(m_send4.call_count, 1)
+                merged = json.loads(snap_file2.read_text(encoding="utf-8"))["snapshots"]
+                self.assertIn(b_bj.location_hash, merged)
+                self.assertIn(b_sh.location_hash, merged)
 
 
 if __name__ == "__main__":
