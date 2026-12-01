@@ -11,28 +11,28 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "运行模式（morning / noon / auto）"
+        description: "运行模式（auto 按定时/北京时间自动判定，或显式指定 morning / noon）"
         required: false
-        default: "morning"
+        default: "auto"
         type: choice
         options:
+          - auto
           - morning
           - noon
-          - auto
       dry_run:
-        description: "仅演练，不发送通知、不写生产缓存"
+        description: "仅演练预览，不发送通知、不写生产缓存（不受 skip_if_sent 影响）"
         required: false
         default: false
         type: boolean
       force_push:
-        description: "午间无变盘时强制推送，或早报忽略今日已发去重"
+        description: "午间无变盘时强制推送，或早报忽略今日已发去重并刷新快照"
         required: false
         default: false
         type: boolean
       skip_if_sent:
-        description: "早报今日已发过时自动跳过（适合外部定时防重）"
+        description: "早报今日已发过时自动跳过（默认开启；手动预览请勾 dry_run，强制重发请勾 force_push）"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -56,6 +56,8 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements-jwt.txt"
 
       - name: Resolve run metadata
         id: meta
@@ -133,6 +135,7 @@ jobs:
         env:
           MASK_LOGS: "true"
           SNAPSHOT_KEY: ${{ secrets.SNAPSHOT_KEY }}
+          ALLOW_SNAPSHOT_KEY_ROTATION: ${{ vars.ALLOW_SNAPSHOT_KEY_ROTATION }}
           NOTIFY_CHANNEL: ${{ secrets.NOTIFY_CHANNEL || vars.NOTIFY_CHANNEL }}
           WXPUSHER_APP_TOKEN: ${{ secrets.WXPUSHER_APP_TOKEN }}
           WXPUSHER_UID: ${{ secrets.WXPUSHER_UID }}
@@ -168,25 +171,7 @@ jobs:
             ARGS+=(--skip-if-sent)
           fi
 
-          BEFORE_HASH=""
-          if [ -f state/morning_snapshot.json ]; then
-            BEFORE_HASH=$(sha256sum state/morning_snapshot.json | awk '{print $1}')
-          fi
-
-          RC=0
-          python3 weather_brief.py "${ARGS[@]}" || RC=$?
-
-          AFTER_HASH=""
-          if [ -f state/morning_snapshot.json ]; then
-            AFTER_HASH=$(sha256sum state/morning_snapshot.json | awk '{print $1}')
-          fi
-
-          if [ -n "$AFTER_HASH" ] && [ "$AFTER_HASH" != "$BEFORE_HASH" ]; then
-            echo "snapshot_updated=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "snapshot_updated=false" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$RC"
+          python3 weather_brief.py "${ARGS[@]}"
 
       - name: Save morning snapshot (morning production run only)
         if: (success() || failure()) && steps.meta.outputs.mode == 'morning' && inputs.dry_run != true && steps.run_brief.outputs.snapshot_updated == 'true' && hashFiles('state/morning_snapshot.json') != ''

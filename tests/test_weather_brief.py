@@ -739,6 +739,317 @@ class WeatherBriefTests(unittest.TestCase):
                 self.assertIn(b_bj.location_hash, merged)
                 self.assertIn(b_sh.location_hash, merged)
 
+    def test_multi_location_missing_active_warning_and_single_no_warning(self) -> None:
+        cfg = {
+            "active_location": "beijing",
+            "locations": {"beijing": {"name": "北京", "lat": 39.9042, "lon": 116.4074}},
+        }
+        multi_env = {
+            "LOCATIONS_JSON": json.dumps(
+                {
+                    "secret_campus": {"name": "秘密校区", "lat": 31.1, "lon": 121.2},
+                    "secret_home": {"name": "秘密家里", "lat": 22.5, "lon": 114.0},
+                }
+            )
+        }
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            locs = config.resolve_locations(cfg, env=multi_env)
+        self.assertEqual([k for k, _ in locs], ["secret_campus"])
+        warn_out = stderr_buf.getvalue()
+        self.assertIn("::warning::", warn_out)
+        self.assertNotIn("secret_campus", warn_out)
+        self.assertNotIn("秘密校区", warn_out)
+
+        single_env = {
+            "LOCATIONS_JSON": json.dumps({"only_one": {"name": "单点", "lat": 31.1, "lon": 121.2}})
+        }
+        stderr_buf2 = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf2):
+            locs2 = config.resolve_locations(cfg, env=single_env)
+        self.assertEqual([k for k, _ in locs2], ["only_one"])
+        self.assertEqual(stderr_buf2.getvalue(), "")
+
+    def test_github_output_partial_failure_force_push_and_dry_run_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap_file = Path(tmpdir) / "snap.json"
+            cfg_file = Path(tmpdir) / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "active_location": "beijing",
+                        "timezone": "Asia/Shanghai",
+                        "locations": {
+                            "beijing": {"name": "北京", "lat": 39.9042, "lon": 116.4074},
+                            "shanghai": {"name": "上海", "lat": 31.2304, "lon": 121.4737},
+                        },
+                        "thresholds": DEFAULT_THRESHOLDS,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_now = mock.MagicMock()
+            fake_now.strftime.return_value = "2026-12-01"
+            fake_now.hour = 7
+            b_bj = make_day(location_key="beijing", location_name="北京", lat=39.9042, lon=116.4074)
+            b_bj.date_str = "2026-12-01"
+            b_sh = make_day(location_key="shanghai", location_name="上海", lat=31.2304, lon=121.4737)
+            b_sh.date_str = "2026-12-01"
+
+            with mock.patch.object(cli, "get_local_now", return_value=fake_now):
+                # 1. Partial failure (loc1 succeeds, loc2 fails) -> exit 1, snapshot_updated=true once
+                gh_out1 = Path(tmpdir) / "gh_out1.txt"
+                with (
+                    mock.patch.dict("os.environ", {"GITHUB_OUTPUT": str(gh_out1)}, clear=False),
+                    mock.patch.object(cli, "build_weather_bundle", side_effect=[b_bj, b_sh]),
+                    mock.patch.object(cli, "dispatch_notification", side_effect=["wxpusher", RuntimeError("boom")]),
+                ):
+                    rc1 = cli.main(
+                        [
+                            "--config",
+                            str(cfg_file),
+                            "--mode",
+                            "morning",
+                            "--location",
+                            "beijing,shanghai",
+                            "--snapshot",
+                            str(snap_file),
+                            "--skip-if-sent",
+                            "--mask-logs",
+                        ]
+                    )
+                self.assertEqual(rc1, 1)
+                self.assertEqual(gh_out1.read_text(encoding="utf-8").splitlines(), ["snapshot_updated=true"])
+
+                # 2. Retry skips loc1 and sends loc2 -> exit 0, snapshot_updated=true once
+                gh_out2 = Path(tmpdir) / "gh_out2.txt"
+                with (
+                    mock.patch.dict("os.environ", {"GITHUB_OUTPUT": str(gh_out2)}, clear=False),
+                    mock.patch.object(cli, "build_weather_bundle", return_value=b_sh) as m_fetch2,
+                    mock.patch.object(cli, "dispatch_notification", return_value="wxpusher") as m_send2,
+                ):
+                    rc2 = cli.main(
+                        [
+                            "--config",
+                            str(cfg_file),
+                            "--mode",
+                            "morning",
+                            "--location",
+                            "beijing,shanghai",
+                            "--snapshot",
+                            str(snap_file),
+                            "--skip-if-sent",
+                            "--mask-logs",
+                        ]
+                    )
+                self.assertEqual(rc2, 0)
+                self.assertEqual(m_fetch2.call_count, 1)
+                self.assertEqual(m_send2.call_count, 1)
+                self.assertEqual(gh_out2.read_text(encoding="utf-8").splitlines(), ["snapshot_updated=true"])
+
+                # 3. Subsequent dedup run skips both -> snapshot_updated=false
+                gh_out3 = Path(tmpdir) / "gh_out3.txt"
+                with (
+                    mock.patch.dict("os.environ", {"GITHUB_OUTPUT": str(gh_out3)}, clear=False),
+                    mock.patch.object(cli, "build_weather_bundle") as m_fetch3,
+                    mock.patch.object(cli, "dispatch_notification") as m_send3,
+                ):
+                    rc3 = cli.main(
+                        [
+                            "--config",
+                            str(cfg_file),
+                            "--mode",
+                            "morning",
+                            "--location",
+                            "beijing,shanghai",
+                            "--snapshot",
+                            str(snap_file),
+                            "--skip-if-sent",
+                        ]
+                    )
+                self.assertEqual(rc3, 0)
+                m_fetch3.assert_not_called()
+                m_send3.assert_not_called()
+                self.assertEqual(gh_out3.read_text(encoding="utf-8").splitlines(), ["snapshot_updated=false"])
+
+                # 4. --force-push with identical weather data still refreshes snapshot -> snapshot_updated=true
+                gh_out4 = Path(tmpdir) / "gh_out4.txt"
+                with (
+                    mock.patch.dict("os.environ", {"GITHUB_OUTPUT": str(gh_out4)}, clear=False),
+                    mock.patch.object(cli, "build_weather_bundle", return_value=b_bj),
+                    mock.patch.object(cli, "dispatch_notification", return_value="wxpusher") as m_send4,
+                ):
+                    rc4 = cli.main(
+                        [
+                            "--config",
+                            str(cfg_file),
+                            "--mode",
+                            "morning",
+                            "--location",
+                            "beijing",
+                            "--snapshot",
+                            str(snap_file),
+                            "--skip-if-sent",
+                            "--force-push",
+                        ]
+                    )
+                self.assertEqual(rc4, 0)
+                self.assertEqual(m_send4.call_count, 1)
+                self.assertEqual(gh_out4.read_text(encoding="utf-8").splitlines(), ["snapshot_updated=true"])
+
+                # 5. --dry-run + --force-push + --skip-if-sent must NEVER send or touch snapshot
+                gh_out5 = Path(tmpdir) / "gh_out5.txt"
+                snap_bytes_before = snap_file.read_bytes()
+                with (
+                    mock.patch.dict("os.environ", {"GITHUB_OUTPUT": str(gh_out5)}, clear=False),
+                    mock.patch.object(cli, "build_weather_bundle", return_value=b_bj),
+                    mock.patch.object(cli, "dispatch_notification") as m_send5,
+                ):
+                    rc5 = cli.main(
+                        [
+                            "--config",
+                            str(cfg_file),
+                            "--mode",
+                            "morning",
+                            "--location",
+                            "beijing",
+                            "--snapshot",
+                            str(snap_file),
+                            "--dry-run",
+                            "--force-push",
+                            "--skip-if-sent",
+                        ]
+                    )
+                self.assertEqual(rc5, 0)
+                m_send5.assert_not_called()
+                self.assertEqual(snap_file.read_bytes(), snap_bytes_before)
+                self.assertEqual(gh_out5.read_text(encoding="utf-8").splitlines(), ["snapshot_updated=false"])
+
+    def test_snapshot_decrypt_and_crypto_fail_fast_with_explicit_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap_file = Path(tmpdir) / "snap.json"
+            cfg_file = Path(tmpdir) / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "active_location": "beijing",
+                        "timezone": "Asia/Shanghai",
+                        "locations": {"beijing": {"name": "北京", "lat": 39.9042, "lon": 116.4074}},
+                        "thresholds": DEFAULT_THRESHOLDS,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_now = mock.MagicMock()
+            fake_now.strftime.return_value = "2026-12-01"
+            fake_now.hour = 7
+            b_bj = make_day(location_key="beijing", location_name="北京", lat=39.9042, lon=116.4074)
+            b_bj.date_str = "2026-12-01"
+            cli._save_snapshot_store(
+                snap_file,
+                "2026-12-01",
+                {b_bj.location_hash: analyzer.build_snapshot(b_bj, DEFAULT_THRESHOLDS)},
+                snapshot_key="old-key",
+            )
+            original_bytes = snap_file.read_bytes()
+
+            with mock.patch.object(cli, "get_local_now", return_value=fake_now):
+                # 1. Wrong SNAPSHOT_KEY must fail-fast BEFORE sending and leave snapshot untouched
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.dict("os.environ", {"SNAPSHOT_KEY": "wrong-key"}, clear=False),
+                    mock.patch.object(cli, "dispatch_notification") as m_send,
+                    contextlib.redirect_stderr(stderr_buf),
+                ):
+                    rc = cli.main(
+                        [
+                            "--config",
+                            str(cfg_file),
+                            "--mode",
+                            "morning",
+                            "--snapshot",
+                            str(snap_file),
+                            "--skip-if-sent",
+                            "--mask-logs",
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+                m_send.assert_not_called()
+                self.assertEqual(snap_file.read_bytes(), original_bytes)
+                self.assertIn("stage=snapshot_load", stderr_buf.getvalue())
+
+                # 2. Missing cryptography must fail-fast even if ALLOW_SNAPSHOT_KEY_ROTATION=true
+                stderr_buf2 = io.StringIO()
+                with (
+                    mock.patch.dict(
+                        "os.environ",
+                        {"SNAPSHOT_KEY": "new-key", "ALLOW_SNAPSHOT_KEY_ROTATION": "true"},
+                        clear=False,
+                    ),
+                    mock.patch.object(cli, "_ensure_crypto_available", side_effect=ImportError("no crypto")),
+                    mock.patch.object(cli, "dispatch_notification") as m_send2,
+                    contextlib.redirect_stderr(stderr_buf2),
+                ):
+                    rc2 = cli.main(
+                        [
+                            "--config",
+                            str(cfg_file),
+                            "--mode",
+                            "morning",
+                            "--snapshot",
+                            str(snap_file),
+                            "--skip-if-sent",
+                            "--mask-logs",
+                        ]
+                    )
+                self.assertEqual(rc2, 1)
+                m_send2.assert_not_called()
+                self.assertIn("stage=snapshot_crypto", stderr_buf2.getvalue())
+
+                # 3. Explicit ALLOW_SNAPSHOT_KEY_ROTATION=true resets unreadable snapshot and re-encrypts with new key
+                stderr_buf3 = io.StringIO()
+                with (
+                    mock.patch.dict(
+                        "os.environ",
+                        {"SNAPSHOT_KEY": "new-key", "ALLOW_SNAPSHOT_KEY_ROTATION": "true"},
+                        clear=False,
+                    ),
+                    mock.patch.object(cli, "build_weather_bundle", return_value=b_bj),
+                    mock.patch.object(cli, "dispatch_notification", return_value="wxpusher") as m_send3,
+                    contextlib.redirect_stderr(stderr_buf3),
+                ):
+                    rc3 = cli.main(
+                        [
+                            "--config",
+                            str(cfg_file),
+                            "--mode",
+                            "morning",
+                            "--snapshot",
+                            str(snap_file),
+                            "--skip-if-sent",
+                            "--mask-logs",
+                        ]
+                    )
+                self.assertEqual(rc3, 0)
+                self.assertEqual(m_send3.call_count, 1)
+                self.assertIn("action=reset_on_rotation", stderr_buf3.getvalue())
+                decrypted = cli.decrypt_snapshot_payload(snap_file.read_text(encoding="utf-8"), "new-key")
+                self.assertIn(b_bj.location_hash, decrypted["snapshots"])
+
+    def test_workflow_defaults_and_pip_cache(self) -> None:
+        import yaml
+
+        wf_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "weather.yml"
+        wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        # PyYAML parses bare `on` key as boolean True
+        on_cfg = wf.get("on", wf.get(True))
+        inputs = on_cfg["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["mode"]["default"], "auto")
+        self.assertIs(inputs["skip_if_sent"]["default"], True)
+        setup_step = next(s for s in wf["jobs"]["brief"]["steps"] if s.get("name") == "Setup Python")
+        self.assertEqual(setup_step["with"]["cache"], "pip")
+        self.assertEqual(setup_step["with"]["cache-dependency-path"], "requirements-jwt.txt")
+
 
 if __name__ == "__main__":
     unittest.main()

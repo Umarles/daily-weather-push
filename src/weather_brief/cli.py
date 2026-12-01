@@ -54,7 +54,29 @@ def decrypt_snapshot_payload(raw_text: str, secret_key: str | None) -> dict[str,
     return parsed
 
 
-def _load_snapshot_store(path: Path, mask_logs: bool, snapshot_key: str | None = None) -> dict[str, dict[str, Any]]:
+def _ensure_crypto_available() -> None:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: F401
+
+
+def _canonical_snapshots_hash(snapshots: dict[str, dict[str, Any]]) -> str:
+    canonical = json.dumps(snapshots, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _write_github_output(key: str, value: str) -> None:
+    out_path = (os.environ.get("GITHUB_OUTPUT") or "").strip()
+    if not out_path:
+        return
+    with Path(out_path).open("a", encoding="utf-8") as fh:
+        fh.write(f"{key}={value}\n")
+
+
+def _load_snapshot_store(
+    path: Path,
+    mask_logs: bool,
+    snapshot_key: str | None = None,
+    allow_key_rotation: bool = False,
+) -> dict[str, dict[str, Any]]:
     if not path.exists():
         return {}
     try:
@@ -63,15 +85,24 @@ def _load_snapshot_store(path: Path, mask_logs: bool, snapshot_key: str | None =
             return {str(k): v for k, v in raw["snapshots"].items() if isinstance(v, dict)}
         if "location_hash" in raw:
             return {str(raw["location_hash"]): raw}
+        return {}
+    except ImportError:
+        raise
     except Exception as exc:
-        if mask_logs:
-            print(f"[warn] stage=snapshot_load error={type(exc).__name__}", file=sys.stderr)
-        else:
-            print(
-                f"[warn] Failed to read morning snapshot: {sanitize_log_text(str(exc), mask_logs)}",
-                file=sys.stderr,
-            )
-    return {}
+        if allow_key_rotation:
+            if mask_logs:
+                print(
+                    f"[warn] stage=snapshot_load action=reset_on_rotation error={type(exc).__name__}",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"[warn] Resetting unreadable snapshot due to ALLOW_SNAPSHOT_KEY_ROTATION: "
+                    f"{sanitize_log_text(str(exc), mask_logs)}",
+                    file=sys.stderr,
+                )
+            return {}
+        raise
 
 
 def _save_snapshot_store(
@@ -133,15 +164,39 @@ def _run(args: argparse.Namespace, mask_logs: bool) -> int:
     qweather_private_key = os.environ.get("QWEATHER_PRIVATE_KEY", "").strip() or None
     qweather_api_key = os.environ.get("QWEATHER_API_KEY", "").strip() or None
     snapshot_key = os.environ.get("SNAPSHOT_KEY", "").strip() or None
+    allow_key_rotation = is_truthy(os.environ.get("ALLOW_SNAPSHOT_KEY_ROTATION"))
 
     snapshot_path = Path(args.snapshot)
     need_existing_snap = mode == "noon" or (mode == "morning" and args.skip_if_sent and not args.dry_run)
-    snapshot_store = _load_snapshot_store(snapshot_path, mask_logs, snapshot_key) if need_existing_snap else {}
+    need_crypto = bool(snapshot_key) and (need_existing_snap or (mode == "morning" and not args.dry_run))
+    try:
+        if need_crypto:
+            stage = "snapshot_crypto"
+            _ensure_crypto_available()
+        stage = "snapshot_load"
+        snapshot_store = (
+            _load_snapshot_store(
+                snapshot_path,
+                mask_logs,
+                snapshot_key,
+                allow_key_rotation=allow_key_rotation,
+            )
+            if need_existing_snap
+            else {}
+        )
+    except Exception as exc:
+        if mask_logs:
+            print(f"[error] stage={stage} type={type(exc).__name__}", file=sys.stderr)
+            return 1
+        raise
+
     saved_snapshots: dict[str, dict[str, Any]] = (
         {k: v for k, v in snapshot_store.items() if v.get("date") == today_str}
         if mode == "morning" and args.skip_if_sent and not args.dry_run
         else {}
     )
+    last_saved_hash = _canonical_snapshots_hash(saved_snapshots) if snapshot_path.exists() and saved_snapshots else ""
+    snapshot_updated = False
     failed_count = 0
 
     for idx, (loc_key, loc_cfg) in enumerate(target_locations, start=1):
@@ -214,7 +269,16 @@ def _run(args: argparse.Namespace, mask_logs: bool) -> int:
             if mode == "morning":
                 # Only persist snapshot AFTER notification succeeds; atomic per-location save
                 saved_snapshots[bundle.location_hash] = build_snapshot(bundle, thresholds)
-                enc_used = _save_snapshot_store(snapshot_path, today_str, saved_snapshots, snapshot_key)
+                new_snap_hash = _canonical_snapshots_hash(saved_snapshots)
+                should_write = args.force_push or (new_snap_hash != last_saved_hash)
+                if should_write:
+                    enc_used = _save_snapshot_store(snapshot_path, today_str, saved_snapshots, snapshot_key)
+                    last_saved_hash = new_snap_hash
+                    if not snapshot_updated:
+                        snapshot_updated = True
+                        _write_github_output("snapshot_updated", "true")
+                else:
+                    enc_used = bool(snapshot_key)
             else:
                 enc_used = False
 
@@ -244,6 +308,8 @@ def _run(args: argparse.Namespace, mask_logs: bool) -> int:
                     file=sys.stderr,
                 )
 
+    if not snapshot_updated:
+        _write_github_output("snapshot_updated", "false")
     return 1 if failed_count else 0
 
 

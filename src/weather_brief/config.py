@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,12 @@ def resolve_locations(
     raw_active = (cli_location or env_map.get("ACTIVE_LOCATION") or "").strip()
     if not raw_active:
         if secret_loc_keys:
+            if len(secret_loc_keys) > 1:
+                print(
+                    "::warning::Multiple locations configured in LOCATIONS_JSON without ACTIVE_LOCATION; "
+                    "defaulting to first entry.",
+                    file=sys.stderr,
+                )
             keys = [secret_loc_keys[0]]
         else:
             keys = [str(cfg.get("active_location") or "beijing").strip()]
