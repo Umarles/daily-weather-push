@@ -1036,6 +1036,50 @@ class WeatherBriefTests(unittest.TestCase):
                 decrypted = cli.decrypt_snapshot_payload(snap_file.read_text(encoding="utf-8"), "new-key")
                 self.assertIn(b_bj.location_hash, decrypted["snapshots"])
 
+    def test_evaluate_running_hourly_slots_aqi_uv_no_temp(self) -> None:
+        # 1. Cold weather should not block ideal slots or display temperature
+        cold = make_day(temp=-2.0, feels=-5.0, aqi=45)
+        for h in range(17, 23):
+            cold.hourly[h].uv_index = 0.0
+        out_cold = analyzer.evaluate_running(cold, DEFAULT_THRESHOLDS)
+        self.assertEqual(out_cold, "17:20日落，**17–23点适宜**（AQI 45优，UV 0）")
+        self.assertNotIn("体感", out_cold)
+        self.assertNotIn("℃", out_cold)
+
+        # 2. High UV at 17:00 and high AQI at 18:00 -> recommend 19-23 ideal slot
+        mixed = make_day(aqi=65)
+        for h in range(17, 23):
+            mixed.hourly[h].uv_index = 0.0
+        mixed.hourly[17].uv_index = 3.2
+        mixed.hourly[18].cn_aqi = 125
+        mixed.hourly[19].cn_aqi = 72
+        mixed.hourly[20].cn_aqi = 88
+        mixed.hourly[21].cn_aqi = 75
+        mixed.hourly[22].cn_aqi = 70
+        out_mixed = analyzer.evaluate_running(mixed, DEFAULT_THRESHOLDS)
+        self.assertEqual(out_mixed, "17:20日落，**19–23点适宜**（AQI 70~88良，UV 0）")
+
+        # 3. No ideal hours, but 20-23 has light pollution (115) while 17-19 is bad (165) -> 20-23可跑
+        caution_day = make_day(aqi=115)
+        for h in range(17, 23):
+            caution_day.hourly[h].uv_index = 0.0
+        for h in range(17, 20):
+            caution_day.hourly[h].cn_aqi = 165
+        out_caution = analyzer.evaluate_running(caution_day, DEFAULT_THRESHOLDS)
+        self.assertEqual(out_caution, "17:20日落，**20–23点可跑**（注意：AQI 115轻度污染，UV 0）")
+
+        # 4. All evening hours > 150 AQI -> 不建议
+        bad_aqi = make_day(aqi=170)
+        bad_aqi.hourly[17].cn_aqi = 160
+        bad_aqi.hourly[22].cn_aqi = 185
+        out_bad = analyzer.evaluate_running(bad_aqi, DEFAULT_THRESHOLDS)
+        self.assertEqual(out_bad, "17:20日落，**不建议**（AQI 160~185中度污染）")
+
+        # 5. All evening hours rainy -> 不建议(全程有雨)
+        rainy = make_day(rain_prob=80, rain_mm=1.2, aqi=40)
+        out_rain = analyzer.evaluate_running(rainy, DEFAULT_THRESHOLDS)
+        self.assertEqual(out_rain, "17:20日落，**不建议**（全程有雨）")
+
     def test_workflow_defaults_and_pip_cache(self) -> None:
         import yaml
 

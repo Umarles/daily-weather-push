@@ -226,12 +226,36 @@ def format_yesterday_delta(bundle: WeatherBundle, thresholds: dict[str, Any]) ->
     return None
 
 
+def _fmt_aqi_range(values: list[int]) -> str:
+    if not values:
+        return "AQI未知"
+    lo, hi = min(values), max(values)
+    cat = aqi_category(hi)
+    if lo == hi:
+        return f"AQI {hi}{cat}"
+    return f"AQI {lo}~{hi}{cat}"
+
+
+def _fmt_uv_summary(values: list[float]) -> str:
+    if not values:
+        return "UV未知"
+    hi = max(values)
+    if hi < 0.1:
+        return "UV 0"
+    lo = min(values)
+    if round(lo, 1) == round(hi, 1):
+        return f"UV {hi:.1f}"
+    return f"UV≤{hi:.1f}"
+
+
 def evaluate_running(bundle: WeatherBundle, thresholds: dict[str, Any]) -> str:
     start_h = int(thresholds.get("run_start_hour", 17))
     end_h = int(thresholds.get("run_end_hour", 22))
     rain_prob_min = int(thresholds.get("rain_prob_min", 40))
     rain_mm_min = float(thresholds.get("rain_mm_min", 0.1))
     gust_warn = float(thresholds.get("gust_umbrella_warn", 29))
+    uv_tan = float(thresholds.get("uv_tanning_min", 2.0))
+    uv_sun = float(thresholds.get("uv_sunscreen_min", 3.0))
     aqi_good = int(thresholds.get("run_aqi_good", 100))
     aqi_bad = int(thresholds.get("run_aqi_bad", 150))
 
@@ -239,54 +263,71 @@ def evaluate_running(bundle: WeatherBundle, thresholds: dict[str, Any]) -> str:
     if not run_pts:
         return "时段数据缺失"
 
-    rainy = [p for p in run_pts if p.rain_prob >= rain_prob_min or p.rain_mm >= rain_mm_min]
-    max_gust = max(p.wind_gust for p in run_pts)
-    min_feels = min(p.feels_like for p in run_pts)
-    max_feels = max(p.feels_like for p in run_pts)
-    run_aqis = [p.cn_aqi for p in run_pts if p.cn_aqi is not None]
-    eff_aqi = max(run_aqis) if run_aqis else bundle.current_aqi
     sunset_prefix = f"{bundle.sunset}日落，" if bundle.sunset else ""
 
-    reasons: list[str] = []
-    bad = False
-    caution = False
+    def _hour_aqi(pt: HourlyPoint) -> int | None:
+        return pt.cn_aqi if pt.cn_aqi is not None else bundle.current_aqi
 
-    if rainy:
-        if len(rainy) == len(run_pts):
-            bad = True
-            reasons.append("全程有雨")
-        else:
-            caution = True
-            reasons.append(f"{format_hour_ranges([p.hour for p in rainy], compact=True)}有雨")
-    if max_gust >= gust_warn:
-        caution = True
-        reasons.append(f"风偏大({beaufort_level(max_gust)}级)")
-    if eff_aqi is not None and eff_aqi > aqi_bad:
-        bad = True
-        reasons.append(f"AQI {eff_aqi}{aqi_category(eff_aqi)}")
-    elif eff_aqi is not None and eff_aqi > aqi_good:
-        caution = True
-        reasons.append(f"AQI {eff_aqi}{aqi_category(eff_aqi)}")
-    if min_feels <= 2:
-        caution = True
-        reasons.append(f"偏冷({fmt_int(min_feels)}℃)")
-    elif max_feels >= 31:
-        caution = True
-        reasons.append(f"偏闷热({fmt_int(max_feels)}℃)")
+    def _is_rainy(pt: HourlyPoint) -> bool:
+        return pt.rain_prob >= rain_prob_min or pt.rain_mm >= rain_mm_min
 
-    dry_good = [
-        p for p in run_pts if p.rain_prob < rain_prob_min and p.rain_mm < rain_mm_min and p.wind_gust < gust_warn
-    ]
-    aqi_str = f"AQI {eff_aqi}{aqi_category(eff_aqi)}" if eff_aqi is not None else "AQI未知"
+    ideal_pts: list[HourlyPoint] = []
+    caution_pts: list[HourlyPoint] = []
 
-    if bad:
-        return f"{sunset_prefix}**不建议**（{'，'.join(reasons)}）"
-    if caution:
-        slot_hint = (
-            f"，可挑{format_hour_ranges([p.hour for p in dry_good], compact=True)}" if dry_good and rainy else ""
+    for pt in run_pts:
+        if _is_rainy(pt):
+            continue
+        pt_aqi = _hour_aqi(pt)
+        if pt_aqi is not None and pt_aqi > aqi_bad:
+            continue
+        is_caution = (
+            (pt_aqi is not None and pt_aqi > aqi_good)
+            or pt.uv_index >= uv_tan
+            or pt.wind_gust >= gust_warn
         )
-        return f"{sunset_prefix}**注意**（{'，'.join(reasons)}{slot_hint}；体感{fmt_int(min_feels)}~{fmt_int(max_feels)}℃）"
-    return f"{sunset_prefix}**适宜**（无雨微风，体感{fmt_int(min_feels)}~{fmt_int(max_feels)}℃，{aqi_str}）"
+        if is_caution:
+            caution_pts.append(pt)
+        else:
+            ideal_pts.append(pt)
+
+    if ideal_pts:
+        slot = format_hour_ranges([p.hour for p in ideal_pts], compact=True)
+        aqis = [v for v in (_hour_aqi(p) for p in ideal_pts) if v is not None]
+        uv_str = _fmt_uv_summary([p.uv_index for p in ideal_pts])
+        return f"{sunset_prefix}**{slot}适宜**（{_fmt_aqi_range(aqis)}，{uv_str}）"
+
+    if caution_pts:
+        slot = format_hour_ranges([p.hour for p in caution_pts], compact=True)
+        aqis = [v for v in (_hour_aqi(p) for p in caution_pts) if v is not None]
+        max_uv = max(p.uv_index for p in caution_pts)
+        max_gust = max(p.wind_gust for p in caution_pts)
+        notes: list[str] = []
+        if aqis and max(aqis) > aqi_good:
+            notes.append(_fmt_aqi_range(aqis))
+        if max_uv >= uv_sun:
+            notes.append(f"UV {max_uv:.1f}需防晒")
+        elif max_uv >= uv_tan:
+            notes.append(f"UV {max_uv:.1f}防晒黑")
+        if max_gust >= gust_warn:
+            notes.append(f"风偏大({beaufort_level(max_gust)}级)")
+        if aqis and max(aqis) <= aqi_good:
+            notes.append(_fmt_aqi_range(aqis))
+        if max_uv < uv_tan:
+            notes.append(_fmt_uv_summary([p.uv_index for p in caution_pts]))
+        return f"{sunset_prefix}**{slot}可跑**（注意：{'，'.join(notes)}）"
+
+    rainy_pts = [p for p in run_pts if _is_rainy(p)]
+    dry_pts = [p for p in run_pts if not _is_rainy(p)]
+    reasons: list[str] = []
+    if len(rainy_pts) == len(run_pts):
+        reasons.append("全程有雨")
+    else:
+        if rainy_pts:
+            reasons.append(f"{format_hour_ranges([p.hour for p in rainy_pts], compact=True)}有雨")
+        bad_aqis = [v for v in (_hour_aqi(p) for p in dry_pts) if v is not None]
+        if bad_aqis:
+            reasons.append(_fmt_aqi_range(bad_aqis))
+    return f"{sunset_prefix}**不建议**（{'，'.join(reasons)}）"
 
 
 def evaluate_tomorrow_alert(bundle: WeatherBundle, thresholds: dict[str, Any]) -> str | None:
