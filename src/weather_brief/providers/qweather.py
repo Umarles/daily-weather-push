@@ -140,29 +140,48 @@ def fetch_qweather_overlay(
 
     warnings: list[WarningItem] = []
     try:
-        warn_url = f"{base}/v7/warning/now?location={urllib.parse.quote(loc_param)}&lang=zh"
-        warn_resp = http_get_json(warn_url, headers=auth_headers)
-        if str(warn_resp.get("code")) == "200":
-            for w in warn_resp.get("warning") or []:
-                status = str(w.get("status") or "Active").lower()
-                if status == "cancel":
-                    continue
-                warnings.append(
-                    WarningItem(
-                        id=str(w.get("id") or w.get("title") or ""),
-                        title=str(w.get("title") or "天气预警"),
-                        level=str(w.get("level") or w.get("severity") or ""),
-                        type_name=str(w.get("typeName") or ""),
-                        text=str(w.get("text") or ""),
-                    )
+        alert_v1_url = f"{base}/weatheralert/v1/current/{lat:.2f}/{lon:.2f}?lang=zh"
+        alert_v1 = http_get_json(alert_v1_url, headers=auth_headers)
+        for a in alert_v1.get("alerts") or []:
+            if not isinstance(a, dict):
+                continue
+            event_type = a.get("eventType") if isinstance(a.get("eventType"), dict) else {}
+            type_name = str(event_type.get("name") or "")
+            title = str(a.get("headline") or type_name or "天气预警").strip()
+            warnings.append(
+                WarningItem(
+                    id=str(a.get("id") or title),
+                    title=title,
+                    level=str(a.get("severity") or ""),
+                    type_name=type_name,
+                    text=str(a.get("description") or ""),
                 )
-    except Exception as exc:
-        if mask_logs:
-            reason = classify_network_error(exc)
-            suffix = f" reason={reason}" if reason != "other" else ""
-            print(f"[warn] source=qweather stage=warning error={type(exc).__name__}{suffix}", file=sys.stderr)
-        else:
-            print(f"[warn] QWeather warning fetch failed: {exc}", file=sys.stderr)
+            )
+    except Exception:
+        try:
+            warn_url = f"{base}/v7/warning/now?location={urllib.parse.quote(loc_param)}&lang=zh"
+            warn_resp = http_get_json(warn_url, headers=auth_headers)
+            if str(warn_resp.get("code")) == "200":
+                for w in warn_resp.get("warning") or []:
+                    status = str(w.get("status") or "Active").lower()
+                    if status == "cancel":
+                        continue
+                    warnings.append(
+                        WarningItem(
+                            id=str(w.get("id") or w.get("title") or ""),
+                            title=str(w.get("title") or "天气预警"),
+                            level=str(w.get("level") or w.get("severity") or ""),
+                            type_name=str(w.get("typeName") or ""),
+                            text=str(w.get("text") or ""),
+                        )
+                    )
+        except Exception as exc:
+            if mask_logs:
+                reason = classify_network_error(exc)
+                suffix = f" reason={reason}" if reason != "other" else ""
+                print(f"[warn] source=qweather stage=warning error={type(exc).__name__}{suffix}", file=sys.stderr)
+            else:
+                print(f"[warn] QWeather warning fetch failed: {exc}", file=sys.stderr)
 
     aqi_val: int | None = None
     aqi_cat: str | None = None

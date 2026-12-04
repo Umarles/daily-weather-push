@@ -1281,6 +1281,74 @@ class WeatherBriefTests(unittest.TestCase):
             self.assertNotIn("secret.example.com", m_disp2.call_args.args[1])
             self.assertNotIn("诊断：", m_disp2.call_args.args[1])
 
+    def test_qweather_weatheralert_v1_parsing_and_v7_fallback(self) -> None:
+        from weather_brief.providers import qweather as qw_mod
+
+        hourly_ok = {
+            "code": "200",
+            "hourly": [
+                {
+                    "fxTime": "2026-12-04T12:00+08:00",
+                    "temp": "15",
+                    "text": "多云",
+                    "windSpeed": "12",
+                    "pop": "10",
+                    "precip": "0.0",
+                    "humidity": "50",
+                }
+            ],
+        }
+        alert_v1_ok = {
+            "metadata": {"zeroResult": False},
+            "alerts": [
+                {
+                    "id": "alert-001",
+                    "eventType": {"name": "大风", "code": "1006"},
+                    "severity": "moderate",
+                    "headline": "北京市气象台发布大风黄色预警",
+                    "description": "预计下午阵风7级",
+                }
+            ],
+        }
+        aq_v1_ok = {"indexes": [{"code": "cn-mee", "aqi": 48, "category": "优"}]}
+
+        with mock.patch.object(qw_mod, "http_get_json", side_effect=[hourly_ok, alert_v1_ok, aq_v1_ok]) as m_get:
+            overlay, warns, aqi_pair = qw_mod.fetch_qweather_overlay(
+                "demo.qweatherapi.com",
+                {"Authorization": "Bearer tok"},
+                39.9042,
+                116.4074,
+                "2026-12-04",
+                mask_logs=True,
+            )
+        self.assertIn(12, overlay)
+        self.assertEqual(len(warns), 1)
+        self.assertEqual(warns[0].id, "alert-001")
+        self.assertEqual(warns[0].title, "北京市气象台发布大风黄色预警")
+        self.assertEqual(warns[0].type_name, "大风")
+        self.assertEqual(aqi_pair, (48, "优"))
+        self.assertIn("/weatheralert/v1/current/39.90/116.41", m_get.call_args_list[1].args[0])
+
+        warn_v7_ok = {
+            "code": "200",
+            "warning": [{"id": "w-old", "title": "寒潮蓝色预警", "level": "Blue", "typeName": "寒潮", "text": "..."}],
+        }
+        with mock.patch.object(
+            qw_mod,
+            "http_get_json",
+            side_effect=[hourly_ok, RuntimeError("HTTP 404"), warn_v7_ok, aq_v1_ok],
+        ):
+            _, warns_fb, _ = qw_mod.fetch_qweather_overlay(
+                "demo.qweatherapi.com",
+                {"Authorization": "Bearer tok"},
+                39.9042,
+                116.4074,
+                "2026-12-04",
+                mask_logs=True,
+            )
+        self.assertEqual(len(warns_fb), 1)
+        self.assertEqual(warns_fb[0].title, "寒潮蓝色预警")
+
 
 if __name__ == "__main__":
     unittest.main()
