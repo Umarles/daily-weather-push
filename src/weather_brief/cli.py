@@ -16,7 +16,13 @@ from weather_brief.config import load_config, resolve_features, resolve_location
 from weather_brief.notifiers import dispatch_notification, send_failure_alert
 from weather_brief.providers import build_weather_bundle
 from weather_brief.renderer import render_morning_brief, render_noon_alert
-from weather_brief.utils import compute_location_hash, get_local_now, is_truthy, sanitize_log_text
+from weather_brief.utils import (
+    classify_network_error,
+    compute_location_hash,
+    get_local_now,
+    is_truthy,
+    sanitize_log_text,
+)
 
 
 def encrypt_snapshot_payload(payload: dict[str, Any], secret_key: str) -> str:
@@ -126,15 +132,27 @@ def _save_snapshot_store(
     return encrypted
 
 
+def _format_failure_summary(stage: str, exc: BaseException) -> str:
+    summary = f"stage={stage} type={type(exc).__name__}"
+    reason = classify_network_error(exc)
+    if reason != "other":
+        summary += f" reason={reason}"
+    return summary
+
+
 def _run(args: argparse.Namespace, mask_logs: bool) -> int:
     if args.notify_failure:
         try:
-            ch = send_failure_alert(run_url=args.run_url, mode=args.mode)
+            ch = send_failure_alert(
+                run_url=args.run_url,
+                mode=args.mode,
+                failure_summary=args.failure_summary,
+            )
             print(f"[info] failure_alert={ch or 'skipped_no_channel'}")
             return 0
         except Exception as exc:
             if mask_logs:
-                print(f"[error] stage=failure_alert type={type(exc).__name__}", file=sys.stderr)
+                print(f"[error] {_format_failure_summary('failure_alert', exc)}", file=sys.stderr)
                 return 1
             raise
 
@@ -153,8 +171,10 @@ def _run(args: argparse.Namespace, mask_logs: bool) -> int:
         thresholds = cfg.get("thresholds") or {}
         features = resolve_features(cfg)
     except Exception as exc:
+        summary = _format_failure_summary(stage, exc)
+        _write_github_output("failure_summary", summary)
         if mask_logs:
-            print(f"[error] stage={stage} type={type(exc).__name__}", file=sys.stderr)
+            print(f"[error] {summary}", file=sys.stderr)
             return 1
         raise
 
@@ -185,8 +205,10 @@ def _run(args: argparse.Namespace, mask_logs: bool) -> int:
             else {}
         )
     except Exception as exc:
+        summary = _format_failure_summary(stage, exc)
+        _write_github_output("failure_summary", summary)
         if mask_logs:
-            print(f"[error] stage={stage} type={type(exc).__name__}", file=sys.stderr)
+            print(f"[error] {summary}", file=sys.stderr)
             return 1
         raise
 
@@ -198,6 +220,7 @@ def _run(args: argparse.Namespace, mask_logs: bool) -> int:
     last_saved_hash = _canonical_snapshots_hash(saved_snapshots) if snapshot_path.exists() and saved_snapshots else ""
     snapshot_updated = False
     failed_count = 0
+    last_failure_summary = ""
 
     for idx, (loc_key, loc_cfg) in enumerate(target_locations, start=1):
         stage = "fetch"
@@ -297,9 +320,11 @@ def _run(args: argparse.Namespace, mask_logs: bool) -> int:
                 print(f"[info] Notification sent via {sent_channel} ({mode}): {title}")
         except (Exception, SystemExit) as exc:
             failed_count += 1
+            summary = _format_failure_summary(stage, exc)
+            last_failure_summary = summary
             if mask_logs:
                 print(
-                    f"[error] idx={idx}/{len(target_locations)} stage={stage} type={type(exc).__name__}",
+                    f"[error] idx={idx}/{len(target_locations)} {summary}",
                     file=sys.stderr,
                 )
             else:
@@ -310,6 +335,8 @@ def _run(args: argparse.Namespace, mask_logs: bool) -> int:
 
     if not snapshot_updated:
         _write_github_output("snapshot_updated", "false")
+    if failed_count and last_failure_summary:
+        _write_github_output("failure_summary", last_failure_summary)
     return 1 if failed_count else 0
 
 
@@ -337,6 +364,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Send a sanitized workflow failure alert via the configured notification channel",
     )
     parser.add_argument("--run-url", default="", help="GitHub Actions run URL for --notify-failure")
+    parser.add_argument(
+        "--failure-summary",
+        default="",
+        help="Whitelisted sanitized failure diagnostic summary for --notify-failure",
+    )
     args = parser.parse_args(argv)
 
     # Default-safe on GitHub Actions even if --mask-logs flag is accidentally omitted

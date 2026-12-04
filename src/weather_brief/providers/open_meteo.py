@@ -7,7 +7,7 @@ import urllib.parse
 from datetime import datetime, timedelta
 
 from weather_brief.models import HourlyPoint
-from weather_brief.utils import http_get_json, pm25_to_cn_aqi
+from weather_brief.utils import classify_network_error, http_get_json, pm25_to_cn_aqi
 
 WMO_CODE_MAP: dict[int, str] = {
     0: "晴",
@@ -138,7 +138,12 @@ def fetch_open_meteo(
                 cams_clear_uv_by_time[t_str] = float(aq_clear[idx])
     except Exception as exc:
         if mask_logs:
-            print(f"[warn] source=open-meteo stage=air_quality error={type(exc).__name__}", file=sys.stderr)
+            reason = classify_network_error(exc)
+            suffix = f" reason={reason}" if reason != "other" else ""
+            print(
+                f"[warn] source=open-meteo stage=air_quality error={type(exc).__name__}{suffix}",
+                file=sys.stderr,
+            )
         else:
             print(f"[warn] Open-Meteo air quality fetch failed: {exc}", file=sys.stderr)
 

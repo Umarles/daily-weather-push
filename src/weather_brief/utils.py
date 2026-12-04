@@ -7,6 +7,8 @@ import hashlib
 import json
 import math
 import re
+import socket
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -75,12 +77,52 @@ def _extract_http_error_detail(exc: urllib.error.HTTPError) -> str:
     return ""
 
 
+def classify_network_error(exc: BaseException) -> str:
+    """Classify an exception into a privacy-safe whitelisted reason code (no URLs, hosts, or raw messages)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"http_{exc.code}"
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, BaseException):
+            return classify_network_error(reason)
+        reason_text = str(reason or "").lower()
+        if "timed out" in reason_text or "timeout" in reason_text:
+            return "timeout"
+        if "ssl" in reason_text or "tls" in reason_text or "eof" in reason_text:
+            return "ssl"
+        if "name or service" in reason_text or "getaddrinfo" in reason_text or "nodename" in reason_text:
+            return "dns"
+        return "url_error"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, ssl.SSLError):
+        return "ssl"
+    if isinstance(exc, socket.gaierror):
+        return "dns"
+    if isinstance(exc, (ConnectionResetError, ConnectionRefusedError, ConnectionAbortedError, BrokenPipeError)):
+        return "conn"
+    if isinstance(exc, RuntimeError):
+        match = re.match(r"^HTTP (\d{3})\b", str(exc))
+        if match:
+            return f"http_{match.group(1)}"
+    return "other"
+
+
+def _parse_retry_after_seconds(exc: urllib.error.HTTPError, max_seconds: float = 30.0) -> float | None:
+    if not exc.headers:
+        return None
+    raw = str(exc.headers.get("Retry-After") or "").strip()
+    if raw.isdigit():
+        return min(float(raw), max_seconds)
+    return None
+
+
 def http_get_json(
     url: str,
     headers: dict[str, str] | None = None,
     timeout: int = HTTP_TIMEOUT,
-    retries: int = 2,
-    backoff_base: float = 2.0,
+    retries: int = 3,
+    backoff_base: float = 3.0,
 ) -> Any:
     req_headers = {
         "User-Agent": USER_AGENT,
@@ -99,7 +141,11 @@ def http_get_json(
         except urllib.error.HTTPError as exc:
             detail = _extract_http_error_detail(exc)
             if exc.code in RETRYABLE_HTTP_CODES and attempt < retries:
-                time.sleep(backoff_base * (2**attempt))
+                delay = backoff_base * (2**attempt)
+                retry_after = _parse_retry_after_seconds(exc)
+                if retry_after is not None:
+                    delay = max(delay, retry_after)
+                time.sleep(delay)
                 continue
             reason = f" {exc.reason}" if exc.reason else ""
             raise RuntimeError(f"HTTP {exc.code}{reason}{detail}") from None
@@ -114,7 +160,7 @@ def http_post_json(
     url: str,
     payload: dict[str, Any],
     timeout: int = HTTP_TIMEOUT,
-    retries: int = 1,
+    retries: int = 2,
     backoff_base: float = 2.0,
 ) -> Any:
     body = json.dumps(payload, ensure_ascii=False).encode()
@@ -138,7 +184,7 @@ def http_post_json(
                 time.sleep(backoff_base * (2**attempt))
                 continue
             raise
-        except urllib.error.URLError:
+        except (urllib.error.URLError, TimeoutError, OSError):
             if attempt < retries:
                 time.sleep(backoff_base * (2**attempt))
                 continue

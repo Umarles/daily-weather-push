@@ -2,6 +2,8 @@ import base64
 import contextlib
 import io
 import json
+import socket
+import ssl
 import sys
 import tempfile
 import unittest
@@ -819,7 +821,10 @@ class WeatherBriefTests(unittest.TestCase):
                         ]
                     )
                 self.assertEqual(rc1, 1)
-                self.assertEqual(gh_out1.read_text(encoding="utf-8").splitlines(), ["snapshot_updated=true"])
+                self.assertEqual(
+                    gh_out1.read_text(encoding="utf-8").splitlines(),
+                    ["snapshot_updated=true", "failure_summary=stage=notify type=RuntimeError"],
+                )
 
                 # 2. Retry skips loc1 and sends loc2 -> exit 0, snapshot_updated=true once
                 gh_out2 = Path(tmpdir) / "gh_out2.txt"
@@ -1093,6 +1098,186 @@ class WeatherBriefTests(unittest.TestCase):
         setup_step = next(s for s in wf["jobs"]["brief"]["steps"] if s.get("name") == "Setup Python")
         self.assertEqual(setup_step["with"]["cache"], "pip")
         self.assertEqual(setup_step["with"]["cache-dependency-path"], "requirements-jwt.txt")
+        notify_step = next(s for s in wf["jobs"]["brief"]["steps"] if s.get("name") == "Notify on failure (sanitized)")
+        self.assertEqual(notify_step["env"]["FAILURE_SUMMARY"], "${{ steps.run_brief.outputs.failure_summary }}")
+        self.assertIn("--failure-summary", notify_step["run"])
+
+    def test_network_error_classification_retry_after_and_post_timeout_retry(self) -> None:
+        self.assertEqual(utils.classify_network_error(urllib.error.URLError(TimeoutError("timed out"))), "timeout")
+        self.assertEqual(utils.classify_network_error(urllib.error.URLError(ssl.SSLError("EOF"))), "ssl")
+        self.assertEqual(utils.classify_network_error(urllib.error.URLError(socket.gaierror("fail"))), "dns")
+        self.assertEqual(utils.classify_network_error(ConnectionResetError("reset")), "conn")
+        self.assertEqual(utils.classify_network_error(RuntimeError("HTTP 503 Service Unavailable")), "http_503")
+        self.assertEqual(utils.classify_network_error(ValueError("bad")), "other")
+
+        class FakeResp:
+            headers: dict[str, str] = {}
+
+            def __enter__(self) -> "FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b'{"ok": true}'
+
+        err_429 = urllib.error.HTTPError(
+            "https://example.com",
+            429,
+            "Too Many Requests",
+            {"Retry-After": "99"},
+            io.BytesIO(b"{}"),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=[err_429, FakeResp()]), mock.patch(
+            "time.sleep"
+        ) as m_sleep:
+            data = utils.http_get_json("https://example.com", retries=3, backoff_base=3.0)
+        self.assertEqual(data, {"ok": True})
+        m_sleep.assert_called_once_with(30.0)
+
+        with mock.patch("urllib.request.urlopen", side_effect=[TimeoutError("slow"), FakeResp()]) as m_post, mock.patch(
+            "time.sleep"
+        ) as m_post_sleep:
+            post_data = utils.http_post_json("https://example.com", {"a": 1}, retries=2, backoff_base=0.01)
+        self.assertEqual(post_data, {"ok": True})
+        self.assertEqual(m_post.call_count, 2)
+        self.assertEqual(m_post_sleep.call_count, 1)
+
+    def test_open_meteo_failure_falls_back_to_qweather_and_raises_if_unavailable(self) -> None:
+        qw_hours = {
+            h: {
+                "temp": 14.0,
+                "weather_text": "多云",
+                "wind_speed": 10.0,
+                "wind_gust": 18.0,
+                "rain_prob": 10,
+                "rain_mm": 0.0,
+                "humidity": 52,
+            }
+            for h in range(8, 24)
+        }
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                providers,
+                "fetch_open_meteo",
+                side_effect=urllib.error.URLError(TimeoutError("timed out")),
+            ),
+            mock.patch.object(providers, "resolve_qweather_auth", return_value=("apikey", {"X-QW-Api-Key": "k"})),
+            mock.patch.object(providers, "fetch_qweather_overlay", return_value=(qw_hours, [], (55, "良"))),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            bundle = providers.build_weather_bundle(
+                location_key="beijing",
+                loc_cfg={"name": "北京", "lat": 39.9042, "lon": 116.4074},
+                tz_name="Asia/Shanghai",
+                target_date="2026-12-04",
+                qweather_host="private.qweatherapi.com",
+                qweather_api_key="dummy",
+                mask_logs=True,
+            )
+        self.assertEqual(bundle.source_code, "qweather-fallback")
+        self.assertEqual(bundle.source_label, "和风(API Key·兜底/缺UV)")
+        self.assertEqual(len(bundle.hourly), 16)
+        self.assertEqual(bundle.current_aqi, 55)
+        self.assertIn(
+            "source=open-meteo stage=forecast fallback=qweather error=URLError reason=timeout",
+            stderr_buf.getvalue(),
+        )
+        self.assertNotIn("private.qweatherapi.com", stderr_buf.getvalue())
+        title, content = renderer.render_morning_brief(bundle, DEFAULT_THRESHOLDS)
+        self.assertIn("北京", title)
+        self.assertIn("和风(API Key·兜底/缺UV)", content)
+
+        # Without QWeather configured, Open-Meteo error must still propagate
+        with mock.patch.object(
+            providers,
+            "fetch_open_meteo",
+            side_effect=urllib.error.URLError(TimeoutError("timed out")),
+        ):
+            with self.assertRaises(urllib.error.URLError):
+                providers.build_weather_bundle(
+                    location_key="beijing",
+                    loc_cfg={"name": "北京", "lat": 39.9042, "lon": 116.4074},
+                    tz_name="Asia/Shanghai",
+                    target_date="2026-12-04",
+                    mask_logs=True,
+                )
+
+        # If BOTH Open-Meteo and QWeather fail, original Open-Meteo error propagates
+        with (
+            mock.patch.object(
+                providers,
+                "fetch_open_meteo",
+                side_effect=urllib.error.URLError(TimeoutError("timed out")),
+            ),
+            mock.patch.object(providers, "resolve_qweather_auth", return_value=("apikey", {"X-QW-Api-Key": "k"})),
+            mock.patch.object(providers, "fetch_qweather_overlay", side_effect=RuntimeError("HTTP 503")),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            with self.assertRaises(urllib.error.URLError):
+                providers.build_weather_bundle(
+                    location_key="beijing",
+                    loc_cfg={"name": "北京", "lat": 39.9042, "lon": 116.4074},
+                    tz_name="Asia/Shanghai",
+                    target_date="2026-12-04",
+                    qweather_host="private.qweatherapi.com",
+                    qweather_api_key="dummy",
+                    mask_logs=True,
+                )
+
+    def test_failure_summary_output_and_alert_sanitization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_file = Path(tmpdir) / "config.json"
+            gh_out = Path(tmpdir) / "gh_out.txt"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "active_location": "beijing",
+                        "timezone": "Asia/Shanghai",
+                        "locations": {"beijing": {"name": "北京", "lat": 39.9042, "lon": 116.4074}},
+                        "thresholds": DEFAULT_THRESHOLDS,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.dict("os.environ", {"GITHUB_OUTPUT": str(gh_out)}, clear=False),
+                mock.patch.object(
+                    cli,
+                    "build_weather_bundle",
+                    side_effect=urllib.error.URLError(TimeoutError("timed out")),
+                ),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = cli.main(["--config", str(cfg_file), "--mode", "noon", "--mask-logs"])
+            self.assertEqual(rc, 1)
+            self.assertIn("stage=fetch type=URLError reason=timeout", stderr_buf.getvalue())
+            self.assertIn(
+                "failure_summary=stage=fetch type=URLError reason=timeout",
+                gh_out.read_text(encoding="utf-8").splitlines(),
+            )
+
+        with mock.patch.object(notifiers, "dispatch_notification", return_value="wxpusher") as m_disp:
+            notifiers.send_failure_alert(
+                run_url="https://github.com/example/repo/actions/runs/1",
+                mode="noon",
+                failure_summary="stage=fetch type=URLError reason=timeout",
+                env={"WXPUSHER_APP_TOKEN": "AT_1", "WXPUSHER_UID": "UID_1"},
+            )
+            self.assertIn("诊断：`stage=fetch type=URLError reason=timeout`", m_disp.call_args.args[1])
+
+        with mock.patch.object(notifiers, "dispatch_notification", return_value="wxpusher") as m_disp2:
+            notifiers.send_failure_alert(
+                run_url="https://github.com/example/repo/actions/runs/1",
+                mode="noon",
+                failure_summary="https://secret.example.com?lat=39.9\ninjected",
+                env={"WXPUSHER_APP_TOKEN": "AT_1", "WXPUSHER_UID": "UID_1"},
+            )
+            self.assertNotIn("secret.example.com", m_disp2.call_args.args[1])
+            self.assertNotIn("诊断：", m_disp2.call_args.args[1])
 
 
 if __name__ == "__main__":

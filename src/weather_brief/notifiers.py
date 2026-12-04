@@ -146,7 +146,12 @@ def dispatch_notification(title: str, content: str, env: dict[str, str] | None =
     )
 
 
-def send_failure_alert(run_url: str = "", mode: str = "", env: dict[str, str] | None = None) -> str | None:
+def send_failure_alert(
+    run_url: str = "",
+    mode: str = "",
+    failure_summary: str = "",
+    env: dict[str, str] | None = None,
+) -> str | None:
     """Send a minimal, privacy-safe failure notice when a scheduled workflow fails."""
     env_map = os.environ if env is None else env
     channel = resolve_notify_channel(env_map)
@@ -156,8 +161,11 @@ def send_failure_alert(run_url: str = "", mode: str = "", env: dict[str, str] | 
     lines = [
         "### 天气简报定时任务异常",
         f"- 模式：`{mode or 'unknown'}`",
-        "- 请打开 GitHub Actions 查看具体报错日志。",
     ]
+    safe_summary = failure_summary.strip()
+    if safe_summary and re.fullmatch(r"[A-Za-z0-9_=.: -]{1,120}", safe_summary):
+        lines.append(f"- 诊断：`{safe_summary}`")
+    lines.append("- 请打开 GitHub Actions 查看具体报错日志。")
     if run_url:
         lines.append(f"- 运行链接：{run_url}")
     return dispatch_notification(title, "\n".join(lines), env=env_map)

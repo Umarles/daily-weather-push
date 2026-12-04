@@ -197,5 +197,6 @@ jobs:
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           RUN_MODE: ${{ steps.meta.outputs.mode }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FAILURE_SUMMARY: ${{ steps.run_brief.outputs.failure_summary }}
         run: |
-          python3 weather_brief.py --notify-failure --mode "${RUN_MODE:-auto}" --run-url "$RUN_URL" --mask-logs
+          python3 weather_brief.py --notify-failure --mode "${RUN_MODE:-auto}" --run-url "$RUN_URL" --failure-summary "$FAILURE_SUMMARY" --mask-logs
