@@ -146,6 +146,7 @@ jobs:
           SMTP_TO: ${{ secrets.SMTP_TO }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           QWEATHER_API_HOST: ${{ secrets.QWEATHER_API_HOST }}
+          QWEATHER_DEVELOPER_ID: ${{ secrets.QWEATHER_DEVELOPER_ID }}
           QWEATHER_PROJECT_ID: ${{ secrets.QWEATHER_PROJECT_ID }}
           QWEATHER_KEY_ID: ${{ secrets.QWEATHER_KEY_ID }}
           QWEATHER_PRIVATE_KEY: ${{ secrets.QWEATHER_PRIVATE_KEY }}

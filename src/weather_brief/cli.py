@@ -179,6 +179,7 @@ def _run(args: argparse.Namespace, mask_logs: bool) -> int:
         raise
 
     qweather_host = os.environ.get("QWEATHER_API_HOST", "").strip() or None
+    qweather_developer_id = os.environ.get("QWEATHER_DEVELOPER_ID", "").strip() or None
     qweather_project_id = os.environ.get("QWEATHER_PROJECT_ID", "").strip() or None
     qweather_key_id = os.environ.get("QWEATHER_KEY_ID", "").strip() or None
     qweather_private_key = os.environ.get("QWEATHER_PRIVATE_KEY", "").strip() or None
@@ -249,6 +250,7 @@ def _run(args: argparse.Namespace, mask_logs: bool) -> int:
                 qweather_key_id=qweather_key_id,
                 qweather_private_key=qweather_private_key,
                 qweather_api_key=qweather_api_key,
+                qweather_developer_id=qweather_developer_id,
                 mask_logs=mask_logs,
             )
 

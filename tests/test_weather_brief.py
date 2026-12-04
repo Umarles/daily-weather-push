@@ -223,7 +223,7 @@ class WeatherBriefTests(unittest.TestCase):
         ).decode()
 
         escaped_pem = pem.replace("\n", "\\n")
-        token = generate_qweather_jwt("PROJ123", "KID456", escaped_pem, now_ts=1795920000)
+        token = generate_qweather_jwt("PROJ123", "KID456", escaped_pem, now_ts=1795920000, developer_id="Q12345ABCD")
         parts = token.split(".")
         self.assertEqual(len(parts), 3)
 
@@ -232,10 +232,12 @@ class WeatherBriefTests(unittest.TestCase):
         sig = _b64url_decode(parts[2])
 
         self.assertEqual(header, {"alg": "EdDSA", "kid": "KID456"})
-        self.assertEqual(payload, {"sub": "PROJ123", "iat": 1795919970, "exp": 1795920900})
+        self.assertEqual(payload, {"iss": "Q12345ABCD", "sub": "PROJ123", "iat": 1795919970, "exp": 1795920900})
         pub.verify(sig, f"{parts[0]}.{parts[1]}".encode("ascii"))
 
-        auth_type, headers = resolve_qweather_auth("demo.qweatherapi.com", "PROJ123", "KID456", pem, "LEGACY_KEY")
+        auth_type, headers = resolve_qweather_auth(
+            "demo.qweatherapi.com", "PROJ123", "KID456", pem, "LEGACY_KEY", developer_id="Q12345ABCD"
+        )
         self.assertEqual(auth_type, "jwt")
         self.assertTrue(headers["Authorization"].startswith("Bearer "))
 

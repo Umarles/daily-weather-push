@@ -21,6 +21,7 @@ def build_weather_bundle(
     qweather_key_id: str | None = None,
     qweather_private_key: str | None = None,
     qweather_api_key: str | None = None,
+    qweather_developer_id: str | None = None,
     mask_logs: bool = False,
 ) -> WeatherBundle:
     lat = float(loc_cfg["lat"])
@@ -73,6 +74,7 @@ def build_weather_bundle(
                 qweather_key_id,
                 qweather_private_key,
                 qweather_api_key,
+                developer_id=qweather_developer_id,
             )
             qw_overlay, warnings, (current_aqi, current_aqi_cat) = fetch_qweather_overlay(
                 qweather_host,

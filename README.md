@@ -55,7 +55,7 @@
      - 单地点快捷写法：`LOCATION_NAME`、`LOCATION_LAT`、`LOCATION_LON`；
      - 或多地点管理：填 `LOCATIONS_JSON`（如 `{"campus":{"name":"校区","lat":30.0,"lon":114.0},"home":{"name":"家乡","lat":28.0,"lon":113.0}}`）+ `ACTIVE_LOCATION`（填 `campus` 单发，或 `campus,home` 同时发两地）。
    - **可选隐私加固**：`SNAPSHOT_KEY`（任意随机长字符串，配置后自动用 AES-256-GCM 加密早报快照缓存）。
-   - **可选和风天气官方预警**：JWT 填 `QWEATHER_API_HOST` / `QWEATHER_PROJECT_ID` / `QWEATHER_KEY_ID` / `QWEATHER_PRIVATE_KEY`，或 API Key 填 `QWEATHER_API_HOST` / `QWEATHER_API_KEY`。
+   - **可选和风天气官方预警**：JWT 填 `QWEATHER_API_HOST` / `QWEATHER_DEVELOPER_ID` / `QWEATHER_PROJECT_ID` / `QWEATHER_KEY_ID` / `QWEATHER_PRIVATE_KEY`，或 API Key 填 `QWEATHER_API_HOST` / `QWEATHER_API_KEY`。
 3. 进入 **Actions → Daily Weather Push → Run workflow**（`mode=morning`）试跑验收。
 4. **（可选，强烈推荐）彻底解决 GitHub Actions 定时延迟**：GitHub 原生 `schedule` 高峰期可能延迟数小时。可在免费服务 [cron-job.org](https://cron-job.org/) 创建每天 `07:30` / `11:45` 的 POST 请求触发 `workflow_dispatch`（请求地址 `https://api.github.com/repos/<用户名>/<仓库名>/actions/workflows/weather.yml/dispatches`，Header 带仅含单仓库 `Actions: Read and write` 权限的 Fine-grained PAT，早报 Body 填 `{"ref":"main","inputs":{"mode":"morning","skip_if_sent":"true"}}`，午间 Body 填 `{"ref":"main","inputs":{"mode":"noon"}}`）。原生 `cron` 会自动检测当日快照并跳过，既准点又不重发。
 

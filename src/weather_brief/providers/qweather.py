@@ -39,6 +39,7 @@ def generate_qweather_jwt(
     private_key_pem: str,
     now_ts: int | None = None,
     ttl_seconds: int = 900,
+    developer_id: str | None = None,
 ) -> str:
     """Sign a QWeather EdDSA (Ed25519) JWT per RFC 8037 & QWeather official spec."""
     try:
@@ -56,11 +57,12 @@ def generate_qweather_jwt(
 
     ts = int(time.time()) if now_ts is None else int(now_ts)
     header = {"alg": "EdDSA", "kid": key_id.strip()}
-    payload = {
-        "sub": project_id.strip(),
-        "iat": ts - 30,
-        "exp": ts + ttl_seconds,
-    }
+    payload: dict[str, Any] = {}
+    if developer_id and developer_id.strip():
+        payload["iss"] = developer_id.strip()
+    payload["sub"] = project_id.strip()
+    payload["iat"] = ts - 30
+    payload["exp"] = ts + ttl_seconds
     header_b64 = _b64url(json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode())
     payload_b64 = _b64url(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode())
     signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
@@ -74,11 +76,17 @@ def resolve_qweather_auth(
     key_id: str | None,
     private_key_pem: str | None,
     api_key: str | None,
+    developer_id: str | None = None,
 ) -> tuple[str, dict[str, str]]:
     if not host:
         return "none", {}
     if project_id and key_id and private_key_pem:
-        token = generate_qweather_jwt(project_id, key_id, private_key_pem)
+        token = generate_qweather_jwt(
+            project_id,
+            key_id,
+            private_key_pem,
+            developer_id=developer_id,
+        )
         return "jwt", {"Authorization": f"Bearer {token}"}
     if api_key:
         return "apikey", {"X-QW-Api-Key": api_key.strip()}
