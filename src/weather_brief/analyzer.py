@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 from typing import Any
 
 from weather_brief.models import HourlyPoint, WarningItem, WeatherBundle
@@ -11,6 +12,10 @@ from weather_brief.utils import aqi_category, beaufort_level, compute_dew_point,
 
 def select_hours(hourly: list[HourlyPoint], start_h: int, end_h: int) -> list[HourlyPoint]:
     return [p for p in hourly if start_h <= p.hour <= end_h]
+
+
+def is_rainy_point(pt: HourlyPoint, rain_prob_min: int, rain_mm_min: float) -> bool:
+    return pt.rain_prob >= rain_prob_min or pt.rain_mm >= rain_mm_min
 
 
 def summarize_period(points: list[HourlyPoint]) -> dict[str, Any]:
@@ -46,11 +51,8 @@ def summarize_period(points: list[HourlyPoint]) -> dict[str, Any]:
     dew_pts = [compute_dew_point(p.temp, p.humidity) for p in points if p.humidity is not None]
 
     rainy_texts = [p.weather_text for p in points if any(k in p.weather_text for k in ("雨", "雪", "雷", "雹"))]
-    if rainy_texts:
-        main_weather = max(set(rainy_texts), key=rainy_texts.count)
-    else:
-        texts = [p.weather_text for p in points]
-        main_weather = max(set(texts), key=texts.count)
+    candidates = rainy_texts or [p.weather_text for p in points]
+    main_weather = Counter(candidates).most_common(1)[0][0]
 
     return {
         "min_temp": round(min(p.temp for p in points), 1),
@@ -269,7 +271,7 @@ def evaluate_running(bundle: WeatherBundle, thresholds: dict[str, Any]) -> str:
         return pt.cn_aqi if pt.cn_aqi is not None else bundle.current_aqi
 
     def _is_rainy(pt: HourlyPoint) -> bool:
-        return pt.rain_prob >= rain_prob_min or pt.rain_mm >= rain_mm_min
+        return is_rainy_point(pt, rain_prob_min, rain_mm_min)
 
     ideal_pts: list[HourlyPoint] = []
     caution_pts: list[HourlyPoint] = []
@@ -345,11 +347,11 @@ def evaluate_tomorrow_alert(bundle: WeatherBundle, thresholds: dict[str, Any]) -
     rain_mm_min = float(alert_cfg.get("rain_mm_min", 5.0))
     gust_min = float(alert_cfg.get("gust_min", thresholds.get("gust_umbrella_warn", 29)))
 
-    today_sm = summarize_period(today_pts)
+    today_max_feels = round(max(p.feels_like for p in today_pts), 1)
     tom_sm = summarize_period(tom_pts)
     today_avg = sum(p.feels_like for p in today_pts) / len(today_pts)
     tom_avg = sum(p.feels_like for p in tom_pts) / len(tom_pts)
-    eff_drop = max(today_avg - tom_avg, today_sm["max_feels"] - tom_sm["max_feels"])
+    eff_drop = max(today_avg - tom_avg, today_max_feels - tom_sm["max_feels"])
 
     items: list[str] = []
     if eff_drop >= drop_min:
@@ -405,13 +407,11 @@ def compare_noon_snapshot(
     aft_now = now_snap["afternoon"]
     reasons: list[str] = []
 
-    snap_matches = (
+    if (
         morning_snap is not None
         and morning_snap.get("date") == current_bundle.date_str
         and morning_snap.get("location_hash") == current_bundle.location_hash
-    )
-
-    if snap_matches and morning_snap is not None:
+    ):
         aft_old = morning_snap.get("afternoon") or {}
         old_rain_prob = int(aft_old.get("max_rain_prob", 0))
         old_rain_mm = float(aft_old.get("total_rain_mm", 0.0))

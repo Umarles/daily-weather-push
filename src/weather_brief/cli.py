@@ -8,31 +8,38 @@ import hashlib
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from weather_brief.analyzer import build_snapshot, compare_noon_snapshot
 from weather_brief.config import load_config, resolve_features, resolve_locations
+from weather_brief.models import WeatherBundle
 from weather_brief.notifiers import dispatch_notification, send_failure_alert
 from weather_brief.providers import build_weather_bundle
 from weather_brief.renderer import render_morning_brief, render_noon_alert
 from weather_brief.utils import (
-    classify_network_error,
     compute_location_hash,
+    format_error_reason_suffix,
     get_local_now,
     is_truthy,
-    sanitize_log_text,
 )
+
+_SNAPSHOT_AAD = b"daily-weather-push:v1"
+
+
+def _derive_snapshot_key(secret_key: str) -> bytes:
+    return hashlib.sha256(secret_key.strip().encode()).digest()
 
 
 def encrypt_snapshot_payload(payload: dict[str, Any], secret_key: str) -> str:
     """Encrypt snapshot JSON using AES-256-GCM (requires cryptography) for safe storage in public Actions Cache."""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-    key_bytes = hashlib.sha256(secret_key.strip().encode()).digest()
+    key_bytes = _derive_snapshot_key(secret_key)
     nonce = os.urandom(12)
     plaintext = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
-    ciphertext = AESGCM(key_bytes).encrypt(nonce, plaintext, b"daily-weather-push:v1")
+    ciphertext = AESGCM(key_bytes).encrypt(nonce, plaintext, _SNAPSHOT_AAD)
     envelope = {
         "v": 1,
         "enc": "aes-256-gcm",
@@ -51,10 +58,10 @@ def decrypt_snapshot_payload(raw_text: str, secret_key: str | None) -> dict[str,
             raise ValueError("Encrypted snapshot found but SNAPSHOT_KEY is not set.")
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-        key_bytes = hashlib.sha256(secret_key.strip().encode()).digest()
+        key_bytes = _derive_snapshot_key(secret_key)
         nonce = base64.b64decode(str(parsed["nonce"]))
         ct = base64.b64decode(str(parsed["ct"]))
-        plaintext = AESGCM(key_bytes).decrypt(nonce, ct, b"daily-weather-push:v1")
+        plaintext = AESGCM(key_bytes).decrypt(nonce, ct, _SNAPSHOT_AAD)
         inner = json.loads(plaintext.decode())
         return inner if isinstance(inner, dict) else {}
     return parsed
@@ -103,8 +110,7 @@ def _load_snapshot_store(
                 )
             else:
                 print(
-                    f"[warn] Resetting unreadable snapshot due to ALLOW_SNAPSHOT_KEY_ROTATION: "
-                    f"{sanitize_log_text(str(exc), mask_logs)}",
+                    f"[warn] Resetting unreadable snapshot due to ALLOW_SNAPSHOT_KEY_ROTATION: {exc}",
                     file=sys.stderr,
                 )
             return {}
@@ -133,28 +139,197 @@ def _save_snapshot_store(
 
 
 def _format_failure_summary(stage: str, exc: BaseException) -> str:
-    summary = f"stage={stage} type={type(exc).__name__}"
-    reason = classify_network_error(exc)
-    if reason != "other":
-        summary += f" reason={reason}"
-    return summary
+    return f"stage={stage} type={type(exc).__name__}{format_error_reason_suffix(exc)}"
+
+
+def _record_fatal_stage_error(stage: str, exc: BaseException, mask_logs: bool) -> bool:
+    summary = _format_failure_summary(stage, exc)
+    _write_github_output("failure_summary", summary)
+    if mask_logs:
+        print(f"[error] {summary}", file=sys.stderr)
+        return True
+    return False
+
+
+def _handle_failure_alert(args: argparse.Namespace, mask_logs: bool) -> int:
+    try:
+        ch = send_failure_alert(
+            run_url=args.run_url,
+            mode=args.mode,
+            failure_summary=args.failure_summary,
+        )
+        print(f"[info] failure_alert={ch or 'skipped_no_channel'}")
+        return 0
+    except Exception as exc:
+        if mask_logs:
+            print(f"[error] {_format_failure_summary('failure_alert', exc)}", file=sys.stderr)
+            return 1
+        raise
+
+
+def _read_qweather_env() -> dict[str, str | None]:
+    return {
+        "qweather_host": os.environ.get("QWEATHER_API_HOST", "").strip() or None,
+        "qweather_developer_id": os.environ.get("QWEATHER_DEVELOPER_ID", "").strip() or None,
+        "qweather_project_id": os.environ.get("QWEATHER_PROJECT_ID", "").strip() or None,
+        "qweather_key_id": os.environ.get("QWEATHER_KEY_ID", "").strip() or None,
+        "qweather_private_key": os.environ.get("QWEATHER_PRIVATE_KEY", "").strip() or None,
+        "qweather_api_key": os.environ.get("QWEATHER_API_KEY", "").strip() or None,
+    }
+
+
+@dataclass(frozen=True)
+class _RunContext:
+    mode: str
+    tz_name: str
+    today_str: str
+    thresholds: dict[str, Any]
+    features: dict[str, bool]
+    qw_env: dict[str, str | None]
+    args: argparse.Namespace
+    mask_logs: bool
+
+
+@dataclass
+class _SnapshotTracker:
+    path: Path
+    today_str: str
+    snapshot_key: str | None
+    store: dict[str, dict[str, Any]]
+    saved: dict[str, dict[str, Any]]
+    last_saved_hash: str
+    updated: bool = False
+
+    def persist_morning(self, bundle: WeatherBundle, thresholds: dict[str, Any], *, force_push: bool) -> bool:
+        self.saved[bundle.location_hash] = build_snapshot(bundle, thresholds)
+        new_snap_hash = _canonical_snapshots_hash(self.saved)
+        if force_push or new_snap_hash != self.last_saved_hash:
+            enc_used = _save_snapshot_store(self.path, self.today_str, self.saved, self.snapshot_key)
+            self.last_saved_hash = new_snap_hash
+            if not self.updated:
+                self.updated = True
+                _write_github_output("snapshot_updated", "true")
+            return enc_used
+        return bool(self.snapshot_key)
+
+
+def _build_location_brief(
+    ctx: _RunContext,
+    bundle: WeatherBundle,
+    snapshot_store: dict[str, dict[str, Any]],
+    idx: int,
+    total: int,
+) -> tuple[str, str, int, bool] | None:
+    if ctx.mode == "morning":
+        title, content = render_morning_brief(bundle, ctx.thresholds, features=ctx.features)
+        return title, content, 0, False
+
+    morning_snap = snapshot_store.get(bundle.location_hash)
+    should_push, reasons, _ = compare_noon_snapshot(morning_snap, bundle, ctx.thresholds)
+    change_count = len(reasons)
+    if not should_push and not ctx.args.force_push:
+        if ctx.mask_logs:
+            print(
+                f"[info] idx={idx}/{total} date={ctx.today_str} mode=noon "
+                f"source={bundle.source_code} auth={bundle.qweather_auth} "
+                "push=skipped reason=no_significant_change"
+            )
+        else:
+            print(f"[info] 午间复核完成（{ctx.today_str} {bundle.location_name}）：下午无显著变盘，跳过推送。")
+        return None
+    forced_flag = False
+    if not reasons:
+        forced_flag = True
+        reasons = ["手动强制测试推送（下午相比早报无显著变盘）"]
+    title, content = render_noon_alert(bundle, reasons, ctx.thresholds, features=ctx.features)
+    return title, content, change_count, forced_flag
+
+
+def _process_location(
+    ctx: _RunContext,
+    tracker: _SnapshotTracker,
+    idx: int,
+    total: int,
+    loc_key: str,
+    loc_cfg: dict[str, Any],
+) -> str | None:
+    stage = "fetch"
+    try:
+        if ctx.mode == "morning" and ctx.args.skip_if_sent and not ctx.args.force_push and not ctx.args.dry_run:
+            loc_hash = compute_location_hash(loc_key, float(loc_cfg["lat"]), float(loc_cfg["lon"]))
+            existing = tracker.store.get(loc_hash)
+            if existing is not None and existing.get("date") == ctx.today_str:
+                tracker.saved[loc_hash] = existing
+                if ctx.mask_logs:
+                    print(
+                        f"[info] idx={idx}/{total} date={ctx.today_str} mode=morning "
+                        "push=skipped reason=already_sent_today"
+                    )
+                else:
+                    print(f"[info] 早报已推送过（{ctx.today_str} {loc_cfg['name']}），跳过重复发送。")
+                return None
+
+        bundle = build_weather_bundle(
+            location_key=loc_key,
+            loc_cfg=loc_cfg,
+            tz_name=ctx.tz_name,
+            target_date=ctx.today_str,
+            mask_logs=ctx.mask_logs,
+            **ctx.qw_env,
+        )
+
+        stage = "analyze"
+        brief = _build_location_brief(ctx, bundle, tracker.store, idx, total)
+        if brief is None:
+            return None
+        title, content, change_count, forced_flag = brief
+
+        if ctx.args.dry_run:
+            if ctx.mask_logs:
+                print(
+                    f"[info] idx={idx}/{total} date={ctx.today_str} mode={ctx.mode} "
+                    f"source={bundle.source_code} auth={bundle.qweather_auth} push=dry_run (content masked)"
+                )
+            else:
+                print(f"=== DRY RUN TITLE ({idx}/{total}) ===\n{title}\n")
+                print(f"=== DRY RUN CONTENT ===\n{content}\n")
+            return None
+
+        stage = "notify"
+        sent_channel = dispatch_notification(title, content)
+        # Only persist snapshot AFTER notification succeeds; atomic per-location save
+        enc_used = (
+            tracker.persist_morning(bundle, ctx.thresholds, force_push=ctx.args.force_push)
+            if ctx.mode == "morning"
+            else False
+        )
+
+        if ctx.mask_logs:
+            extra = ""
+            if ctx.mode == "noon":
+                extra = " forced=true" if forced_flag else f" changes={change_count}"
+            elif ctx.mode == "morning":
+                extra = f" snap_enc={'yes' if enc_used else 'no'}"
+            print(
+                f"[info] idx={idx}/{total} date={ctx.today_str} mode={ctx.mode} "
+                f"source={bundle.source_code} auth={bundle.qweather_auth} "
+                f"channel={sent_channel} push=sent{extra}"
+            )
+        else:
+            print(f"[info] Notification sent via {sent_channel} ({ctx.mode}): {title}")
+        return None
+    except (Exception, SystemExit) as exc:
+        summary = _format_failure_summary(stage, exc)
+        if ctx.mask_logs:
+            print(f"[error] idx={idx}/{total} {summary}", file=sys.stderr)
+        else:
+            print(f"[error] Location {idx}/{total} failed at {stage}: {exc}", file=sys.stderr)
+        return summary
 
 
 def _run(args: argparse.Namespace, mask_logs: bool) -> int:
     if args.notify_failure:
-        try:
-            ch = send_failure_alert(
-                run_url=args.run_url,
-                mode=args.mode,
-                failure_summary=args.failure_summary,
-            )
-            print(f"[info] failure_alert={ch or 'skipped_no_channel'}")
-            return 0
-        except Exception as exc:
-            if mask_logs:
-                print(f"[error] {_format_failure_summary('failure_alert', exc)}", file=sys.stderr)
-                return 1
-            raise
+        return _handle_failure_alert(args, mask_logs)
 
     stage = "config"
     try:
@@ -162,31 +337,27 @@ def _run(args: argparse.Namespace, mask_logs: bool) -> int:
         tz_name = str(cfg.get("timezone", "Asia/Shanghai"))
         now = get_local_now(tz_name)
         today_str = now.strftime("%Y-%m-%d")
-
-        mode = args.mode
-        if mode == "auto":
-            mode = "morning" if now.hour < 11 else "noon"
-
+        mode = ("morning" if now.hour < 11 else "noon") if args.mode == "auto" else args.mode
         target_locations = resolve_locations(cfg, cli_location=args.location)
         thresholds = cfg.get("thresholds") or {}
         features = resolve_features(cfg)
     except Exception as exc:
-        summary = _format_failure_summary(stage, exc)
-        _write_github_output("failure_summary", summary)
-        if mask_logs:
-            print(f"[error] {summary}", file=sys.stderr)
+        if _record_fatal_stage_error(stage, exc, mask_logs):
             return 1
         raise
 
-    qweather_host = os.environ.get("QWEATHER_API_HOST", "").strip() or None
-    qweather_developer_id = os.environ.get("QWEATHER_DEVELOPER_ID", "").strip() or None
-    qweather_project_id = os.environ.get("QWEATHER_PROJECT_ID", "").strip() or None
-    qweather_key_id = os.environ.get("QWEATHER_KEY_ID", "").strip() or None
-    qweather_private_key = os.environ.get("QWEATHER_PRIVATE_KEY", "").strip() or None
-    qweather_api_key = os.environ.get("QWEATHER_API_KEY", "").strip() or None
+    ctx = _RunContext(
+        mode=mode,
+        tz_name=tz_name,
+        today_str=today_str,
+        thresholds=thresholds,
+        features=features,
+        qw_env=_read_qweather_env(),
+        args=args,
+        mask_logs=mask_logs,
+    )
     snapshot_key = os.environ.get("SNAPSHOT_KEY", "").strip() or None
     allow_key_rotation = is_truthy(os.environ.get("ALLOW_SNAPSHOT_KEY_ROTATION"))
-
     snapshot_path = Path(args.snapshot)
     need_existing_snap = mode == "noon" or (mode == "morning" and args.skip_if_sent and not args.dry_run)
     need_crypto = bool(snapshot_key) and (need_existing_snap or (mode == "morning" and not args.dry_run))
@@ -206,10 +377,7 @@ def _run(args: argparse.Namespace, mask_logs: bool) -> int:
             else {}
         )
     except Exception as exc:
-        summary = _format_failure_summary(stage, exc)
-        _write_github_output("failure_summary", summary)
-        if mask_logs:
-            print(f"[error] {summary}", file=sys.stderr)
+        if _record_fatal_stage_error(stage, exc, mask_logs):
             return 1
         raise
 
@@ -219,123 +387,25 @@ def _run(args: argparse.Namespace, mask_logs: bool) -> int:
         else {}
     )
     last_saved_hash = _canonical_snapshots_hash(saved_snapshots) if snapshot_path.exists() and saved_snapshots else ""
-    snapshot_updated = False
+    tracker = _SnapshotTracker(
+        path=snapshot_path,
+        today_str=today_str,
+        snapshot_key=snapshot_key,
+        store=snapshot_store,
+        saved=saved_snapshots,
+        last_saved_hash=last_saved_hash,
+    )
+
     failed_count = 0
     last_failure_summary = ""
-
+    total = len(target_locations)
     for idx, (loc_key, loc_cfg) in enumerate(target_locations, start=1):
-        stage = "fetch"
-        try:
-            if mode == "morning" and args.skip_if_sent and not args.force_push and not args.dry_run:
-                loc_hash = compute_location_hash(loc_key, float(loc_cfg["lat"]), float(loc_cfg["lon"]))
-                existing = snapshot_store.get(loc_hash)
-                if existing is not None and existing.get("date") == today_str:
-                    saved_snapshots[loc_hash] = existing
-                    if mask_logs:
-                        print(
-                            f"[info] idx={idx}/{len(target_locations)} date={today_str} mode=morning "
-                            "push=skipped reason=already_sent_today"
-                        )
-                    else:
-                        print(f"[info] 早报已推送过（{today_str} {loc_cfg['name']}），跳过重复发送。")
-                    continue
-
-            bundle = build_weather_bundle(
-                location_key=loc_key,
-                loc_cfg=loc_cfg,
-                tz_name=tz_name,
-                target_date=today_str,
-                qweather_host=qweather_host,
-                qweather_project_id=qweather_project_id,
-                qweather_key_id=qweather_key_id,
-                qweather_private_key=qweather_private_key,
-                qweather_api_key=qweather_api_key,
-                qweather_developer_id=qweather_developer_id,
-                mask_logs=mask_logs,
-            )
-
-            stage = "analyze"
-            change_count = 0
-            forced_flag = False
-            if mode == "morning":
-                title, content = render_morning_brief(bundle, thresholds, features=features)
-            else:
-                morning_snap = snapshot_store.get(bundle.location_hash)
-                should_push, reasons, _ = compare_noon_snapshot(morning_snap, bundle, thresholds)
-                change_count = len(reasons)
-                if not should_push and not args.force_push:
-                    if mask_logs:
-                        print(
-                            f"[info] idx={idx}/{len(target_locations)} date={today_str} mode=noon "
-                            f"source={bundle.source_code} auth={bundle.qweather_auth} "
-                            f"push=skipped reason=no_significant_change"
-                        )
-                    else:
-                        print(f"[info] 午间复核完成（{today_str} {bundle.location_name}）：下午无显著变盘，跳过推送。")
-                    continue
-                if not reasons:
-                    forced_flag = True
-                    reasons = ["手动强制测试推送（下午相比早报无显著变盘）"]
-                title, content = render_noon_alert(bundle, reasons, thresholds, features=features)
-
-            if args.dry_run:
-                if mask_logs:
-                    print(
-                        f"[info] idx={idx}/{len(target_locations)} date={today_str} mode={mode} "
-                        f"source={bundle.source_code} auth={bundle.qweather_auth} push=dry_run (content masked)"
-                    )
-                else:
-                    print(f"=== DRY RUN TITLE ({idx}/{len(target_locations)}) ===\n{title}\n")
-                    print(f"=== DRY RUN CONTENT ===\n{content}\n")
-                continue
-
-            stage = "notify"
-            sent_channel = dispatch_notification(title, content)
-            if mode == "morning":
-                # Only persist snapshot AFTER notification succeeds; atomic per-location save
-                saved_snapshots[bundle.location_hash] = build_snapshot(bundle, thresholds)
-                new_snap_hash = _canonical_snapshots_hash(saved_snapshots)
-                should_write = args.force_push or (new_snap_hash != last_saved_hash)
-                if should_write:
-                    enc_used = _save_snapshot_store(snapshot_path, today_str, saved_snapshots, snapshot_key)
-                    last_saved_hash = new_snap_hash
-                    if not snapshot_updated:
-                        snapshot_updated = True
-                        _write_github_output("snapshot_updated", "true")
-                else:
-                    enc_used = bool(snapshot_key)
-            else:
-                enc_used = False
-
-            if mask_logs:
-                extra = ""
-                if mode == "noon":
-                    extra = " forced=true" if forced_flag else f" changes={change_count}"
-                elif mode == "morning":
-                    extra = f" snap_enc={'yes' if enc_used else 'no'}"
-                print(
-                    f"[info] idx={idx}/{len(target_locations)} date={today_str} mode={mode} "
-                    f"source={bundle.source_code} auth={bundle.qweather_auth} "
-                    f"channel={sent_channel} push=sent{extra}"
-                )
-            else:
-                print(f"[info] Notification sent via {sent_channel} ({mode}): {title}")
-        except (Exception, SystemExit) as exc:
+        failure = _process_location(ctx, tracker, idx, total, loc_key, loc_cfg)
+        if failure is not None:
             failed_count += 1
-            summary = _format_failure_summary(stage, exc)
-            last_failure_summary = summary
-            if mask_logs:
-                print(
-                    f"[error] idx={idx}/{len(target_locations)} {summary}",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    f"[error] Location {idx}/{len(target_locations)} failed at {stage}: {exc}",
-                    file=sys.stderr,
-                )
+            last_failure_summary = failure
 
-    if not snapshot_updated:
+    if not tracker.updated:
         _write_github_output("snapshot_updated", "false")
     if failed_count and last_failure_summary:
         _write_github_output("failure_summary", last_failure_summary)

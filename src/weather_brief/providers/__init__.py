@@ -2,13 +2,63 @@
 
 from __future__ import annotations
 
-import sys
 from typing import Any
 
 from weather_brief.models import HourlyPoint, WarningItem, WeatherBundle
 from weather_brief.providers.open_meteo import fetch_open_meteo
 from weather_brief.providers.qweather import fetch_qweather_overlay, resolve_qweather_auth
-from weather_brief.utils import aqi_category, classify_network_error, compute_location_hash
+from weather_brief.utils import aqi_category, compute_location_hash, log_provider_warning
+
+
+def _merge_qweather_overlay(
+    om_points: dict[int, HourlyPoint],
+    qw_overlay: dict[int, dict[str, Any]],
+    target_date: str,
+    current_aqi: int | None,
+) -> None:
+    if om_points:
+        for hour, patch in qw_overlay.items():
+            pt = om_points.get(hour)
+            if pt is None:
+                continue
+            if "temp" in patch:
+                delta = patch["temp"] - pt.temp
+                pt.temp = patch["temp"]
+                pt.feels_like = round(pt.feels_like + delta, 1)
+            if "weather_text" in patch:
+                pt.weather_text = patch["weather_text"]
+            if "wind_speed" in patch:
+                pt.wind_speed = patch["wind_speed"]
+                pt.wind_gust = round(max(pt.wind_gust, pt.wind_speed), 1)
+            if "wind_gust" in patch:
+                pt.wind_gust = round(max(patch["wind_gust"], pt.wind_speed), 1)
+            if "rain_prob" in patch:
+                pt.rain_prob = patch["rain_prob"]
+            if "rain_mm" in patch:
+                pt.rain_mm = patch["rain_mm"]
+            if "humidity" in patch:
+                pt.humidity = patch["humidity"]
+        return
+
+    for hour, patch in sorted(qw_overlay.items()):
+        temp = float(patch.get("temp", 0.0))
+        wind_speed = float(patch.get("wind_speed", 0.0))
+        wind_gust = float(patch.get("wind_gust", wind_speed))
+        om_points[hour] = HourlyPoint(
+            hour=hour,
+            date_str=target_date,
+            temp=round(temp, 1),
+            feels_like=round(temp, 1),
+            weather_text=str(patch.get("weather_text") or "多云"),
+            wind_speed=round(wind_speed, 1),
+            wind_gust=round(max(wind_gust, wind_speed), 1),
+            uv_index=0.0,
+            rain_prob=int(patch.get("rain_prob", 0)),
+            rain_mm=round(float(patch.get("rain_mm", 0.0)), 2),
+            humidity=patch.get("humidity"),
+            pm25=None,
+            cn_aqi=current_aqi,
+        )
 
 
 def build_weather_bundle(
@@ -49,15 +99,14 @@ def build_weather_bundle(
         open_meteo_exc = exc
         if not has_qweather:
             raise
-        if mask_logs:
-            reason = classify_network_error(exc)
-            suffix = f" reason={reason}" if reason != "other" else ""
-            print(
-                f"[warn] source=open-meteo stage=forecast fallback=qweather error={type(exc).__name__}{suffix}",
-                file=sys.stderr,
-            )
-        else:
-            print(f"[warn] Open-Meteo failed, falling back to QWeather: {exc}", file=sys.stderr)
+        log_provider_warning(
+            "open-meteo",
+            "forecast",
+            exc,
+            mask_logs=mask_logs,
+            plain_prefix="Open-Meteo failed, falling back to QWeather",
+            fallback="qweather",
+        )
 
     warnings: list[WarningItem] = []
     qweather_used = False
@@ -86,60 +135,17 @@ def build_weather_bundle(
             )
             if qw_overlay:
                 qweather_used = True
-                if om_points:
-                    for hour, patch in qw_overlay.items():
-                        if hour not in om_points:
-                            continue
-                        pt = om_points[hour]
-                        if "temp" in patch:
-                            delta = patch["temp"] - pt.temp
-                            pt.temp = patch["temp"]
-                            pt.feels_like = round(pt.feels_like + delta, 1)
-                        if "weather_text" in patch:
-                            pt.weather_text = patch["weather_text"]
-                        if "wind_speed" in patch:
-                            pt.wind_speed = patch["wind_speed"]
-                            pt.wind_gust = round(max(pt.wind_gust, pt.wind_speed), 1)
-                        if "wind_gust" in patch:
-                            pt.wind_gust = patch["wind_gust"]
-                        if "rain_prob" in patch:
-                            pt.rain_prob = patch["rain_prob"]
-                        if "rain_mm" in patch:
-                            pt.rain_mm = patch["rain_mm"]
-                        if "humidity" in patch:
-                            pt.humidity = patch["humidity"]
-                else:
-                    for hour, patch in sorted(qw_overlay.items()):
-                        temp = float(patch.get("temp", 0.0))
-                        wind_speed = float(patch.get("wind_speed", 0.0))
-                        wind_gust = float(patch.get("wind_gust", wind_speed))
-                        om_points[hour] = HourlyPoint(
-                            hour=hour,
-                            date_str=target_date,
-                            temp=round(temp, 1),
-                            feels_like=round(temp, 1),
-                            weather_text=str(patch.get("weather_text") or "多云"),
-                            wind_speed=round(wind_speed, 1),
-                            wind_gust=round(max(wind_gust, wind_speed), 1),
-                            uv_index=0.0,
-                            rain_prob=int(patch.get("rain_prob", 0)),
-                            rain_mm=round(float(patch.get("rain_mm", 0.0)), 2),
-                            humidity=patch.get("humidity"),
-                            pm25=None,
-                            cn_aqi=current_aqi,
-                        )
+                _merge_qweather_overlay(om_points, qw_overlay, target_date, current_aqi)
         except Exception as exc:
-            if mask_logs:
-                qweather_error = type(exc).__name__
-                reason = classify_network_error(exc)
-                suffix = f" reason={reason}" if reason != "other" else ""
-                print(
-                    f"[warn] source=qweather stage=overlay fallback=open-meteo error={qweather_error}{suffix}",
-                    file=sys.stderr,
-                )
-            else:
-                qweather_error = str(exc)
-                print(f"[warn] QWeather failed, falling back to Open-Meteo: {qweather_error}", file=sys.stderr)
+            qweather_error = type(exc).__name__ if mask_logs else str(exc)
+            log_provider_warning(
+                "qweather",
+                "overlay",
+                exc,
+                mask_logs=mask_logs,
+                plain_prefix="QWeather failed, falling back to Open-Meteo",
+                fallback="open-meteo",
+            )
 
     if not om_points:
         if open_meteo_exc is not None:

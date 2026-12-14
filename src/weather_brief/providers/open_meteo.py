@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import sys
 import urllib.parse
+from collections.abc import Sequence
 from datetime import datetime, timedelta
+from typing import Any
 
 from weather_brief.models import HourlyPoint
-from weather_brief.utils import classify_network_error, http_get_json, pm25_to_cn_aqi
+from weather_brief.utils import clamp_percent, http_get_json, log_provider_warning, pm25_to_cn_aqi
 
 WMO_CODE_MAP: dict[int, str] = {
     0: "晴",
@@ -53,6 +54,76 @@ def adjust_uv_for_clouds(uv: float, clear_uv: float | None, cloud_cover: float |
     return round(val * factor, 1)
 
 
+def _at_opt_float(seq: Sequence[Any], idx: int) -> float | None:
+    return float(seq[idx]) if idx < len(seq) and seq[idx] is not None else None
+
+
+def _at_float(seq: Sequence[Any], idx: int, default: float) -> float:
+    return float(seq[idx]) if idx < len(seq) and seq[idx] is not None else default
+
+
+def _at_int(seq: Sequence[Any], idx: int, default: int, *, round_val: bool = True) -> int:
+    if idx >= len(seq) or seq[idx] is None:
+        return default
+    return int(round(seq[idx])) if round_val else int(seq[idx])
+
+
+def _extract_sun_times(daily_data: dict[str, Any], target_date: str) -> tuple[str | None, str | None]:
+    daily_times = daily_data.get("time") or []
+    sunrises = daily_data.get("sunrise") or []
+    sunsets = daily_data.get("sunset") or []
+    for idx, d_str in enumerate(daily_times):
+        if d_str == target_date:
+            sunrise = str(sunrises[idx])[11:16] if idx < len(sunrises) and sunrises[idx] else None
+            sunset = str(sunsets[idx])[11:16] if idx < len(sunsets) and sunsets[idx] else None
+            return sunrise, sunset
+    return None, None
+
+
+def _fetch_open_meteo_air_quality(
+    lat: float,
+    lon: float,
+    tz_name: str,
+    mask_logs: bool,
+) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
+    pm25_by_time: dict[str, float] = {}
+    cams_uv_by_time: dict[str, float] = {}
+    cams_clear_uv_by_time: dict[str, float] = {}
+    try:
+        aq_params = urllib.parse.urlencode(
+            {
+                "latitude": f"{lat:.4f}",
+                "longitude": f"{lon:.4f}",
+                "hourly": "pm2_5,uv_index,uv_index_clear_sky",
+                "timezone": tz_name,
+                "forecast_days": 2,
+            }
+        )
+        aq_url = f"https://air-quality-api.open-meteo.com/v1/air-quality?{aq_params}"
+        aq_data = http_get_json(aq_url)
+        aq_hourly = aq_data.get("hourly") or {}
+        aq_times = aq_hourly.get("time") or []
+        aq_pm = aq_hourly.get("pm2_5") or []
+        aq_uv = aq_hourly.get("uv_index") or []
+        aq_clear = aq_hourly.get("uv_index_clear_sky") or []
+        for idx, t_str in enumerate(aq_times):
+            if (pm := _at_opt_float(aq_pm, idx)) is not None:
+                pm25_by_time[t_str] = pm
+            if (uv_val := _at_opt_float(aq_uv, idx)) is not None:
+                cams_uv_by_time[t_str] = uv_val
+            if (clear_val := _at_opt_float(aq_clear, idx)) is not None:
+                cams_clear_uv_by_time[t_str] = clear_val
+    except Exception as exc:
+        log_provider_warning(
+            "open-meteo",
+            "air_quality",
+            exc,
+            mask_logs=mask_logs,
+            plain_prefix="Open-Meteo air quality fetch failed",
+        )
+    return pm25_by_time, cams_uv_by_time, cams_clear_uv_by_time
+
+
 def fetch_open_meteo(
     lat: float,
     lon: float,
@@ -95,57 +166,10 @@ def fetch_open_meteo(
     hourly_data = data.get("hourly") or {}
     times = hourly_data.get("time") or []
 
-    sunrise: str | None = None
-    sunset: str | None = None
-    daily_data = data.get("daily") or {}
-    daily_times = daily_data.get("time") or []
-    sunrises = daily_data.get("sunrise") or []
-    sunsets = daily_data.get("sunset") or []
-    for idx, d_str in enumerate(daily_times):
-        if d_str == target_date:
-            if idx < len(sunrises) and sunrises[idx]:
-                sunrise = str(sunrises[idx])[11:16]
-            if idx < len(sunsets) and sunsets[idx]:
-                sunset = str(sunsets[idx])[11:16]
-            break
-
-    pm25_by_time: dict[str, float] = {}
-    cams_uv_by_time: dict[str, float] = {}
-    cams_clear_uv_by_time: dict[str, float] = {}
-    try:
-        aq_params = urllib.parse.urlencode(
-            {
-                "latitude": f"{lat:.4f}",
-                "longitude": f"{lon:.4f}",
-                "hourly": "pm2_5,uv_index,uv_index_clear_sky",
-                "timezone": tz_name,
-                "forecast_days": 2,
-            }
-        )
-        aq_url = f"https://air-quality-api.open-meteo.com/v1/air-quality?{aq_params}"
-        aq_data = http_get_json(aq_url)
-        aq_hourly = aq_data.get("hourly") or {}
-        aq_times = aq_hourly.get("time") or []
-        aq_pm = aq_hourly.get("pm2_5") or []
-        aq_uv = aq_hourly.get("uv_index") or []
-        aq_clear = aq_hourly.get("uv_index_clear_sky") or []
-        for idx, t_str in enumerate(aq_times):
-            if idx < len(aq_pm) and aq_pm[idx] is not None:
-                pm25_by_time[t_str] = float(aq_pm[idx])
-            if idx < len(aq_uv) and aq_uv[idx] is not None:
-                cams_uv_by_time[t_str] = float(aq_uv[idx])
-            if idx < len(aq_clear) and aq_clear[idx] is not None:
-                cams_clear_uv_by_time[t_str] = float(aq_clear[idx])
-    except Exception as exc:
-        if mask_logs:
-            reason = classify_network_error(exc)
-            suffix = f" reason={reason}" if reason != "other" else ""
-            print(
-                f"[warn] source=open-meteo stage=air_quality error={type(exc).__name__}{suffix}",
-                file=sys.stderr,
-            )
-        else:
-            print(f"[warn] Open-Meteo air quality fetch failed: {exc}", file=sys.stderr)
+    sunrise, sunset = _extract_sun_times(data.get("daily") or {}, target_date)
+    pm25_by_time, cams_uv_by_time, cams_clear_uv_by_time = _fetch_open_meteo_air_quality(
+        lat, lon, tz_name, mask_logs
+    )
 
     today_points: dict[int, HourlyPoint] = {}
     yesterday_points: dict[int, HourlyPoint] = {}
@@ -173,21 +197,21 @@ def fetch_open_meteo(
         if day_key not in buckets:
             continue
         hour = int(t_str[11:13])
-        temp = float(temps[idx]) if idx < len(temps) and temps[idx] is not None else 0.0
-        feel = float(feels[idx]) if idx < len(feels) and feels[idx] is not None else temp
+        temp = _at_float(temps, idx, 0.0)
+        feel = _at_float(feels, idx, temp)
         hum = int(round(hums[idx])) if idx < len(hums) and hums[idx] is not None else None
-        prob = int(round(probs[idx])) if idx < len(probs) and probs[idx] is not None else 0
-        rain_mm = float(precips[idx]) if idx < len(precips) and precips[idx] is not None else 0.0
-        code = int(codes[idx]) if idx < len(codes) and codes[idx] is not None else 0
-        cloud = float(clouds[idx]) if idx < len(clouds) and clouds[idx] is not None else None
-        speed = float(speeds[idx]) if idx < len(speeds) and speeds[idx] is not None else 0.0
-        gust = float(gusts[idx]) if idx < len(gusts) and gusts[idx] is not None else speed
+        prob = _at_int(probs, idx, 0)
+        rain_mm = _at_float(precips, idx, 0.0)
+        code = _at_int(codes, idx, 0, round_val=False)
+        cloud = _at_opt_float(clouds, idx)
+        speed = _at_float(speeds, idx, 0.0)
+        gust = _at_float(gusts, idx, speed)
         if t_str in cams_uv_by_time:
             raw_uv = cams_uv_by_time[t_str]
             raw_clear = cams_clear_uv_by_time.get(t_str)
         else:
-            raw_uv = float(uvs[idx]) if idx < len(uvs) and uvs[idx] is not None else 0.0
-            raw_clear = float(clear_uvs[idx]) if idx < len(clear_uvs) and clear_uvs[idx] is not None else None
+            raw_uv = _at_float(uvs, idx, 0.0)
+            raw_clear = _at_opt_float(clear_uvs, idx)
         uv = adjust_uv_for_clouds(raw_uv, raw_clear, cloud)
         pm25 = pm25_by_time.get(t_str)
         buckets[day_key][hour] = HourlyPoint(
@@ -199,9 +223,9 @@ def fetch_open_meteo(
             wind_speed=round(speed, 1),
             wind_gust=round(max(gust, speed), 1),
             uv_index=uv,
-            rain_prob=max(0, min(100, prob)),
+            rain_prob=clamp_percent(prob),
             rain_mm=round(max(rain_mm, 0.0), 2),
-            humidity=max(0, min(100, hum)) if hum is not None else None,
+            humidity=clamp_percent(hum) if hum is not None else None,
             pm25=round(pm25, 1) if pm25 is not None else None,
             cn_aqi=pm25_to_cn_aqi(pm25),
         )

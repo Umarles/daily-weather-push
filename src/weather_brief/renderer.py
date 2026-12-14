@@ -14,11 +14,12 @@ from weather_brief.analyzer import (
     evaluate_running,
     evaluate_tomorrow_alert,
     format_yesterday_delta,
+    is_rainy_point,
     select_hours,
     summarize_period,
 )
 from weather_brief.config import DEFAULT_FEATURES
-from weather_brief.models import WeatherBundle
+from weather_brief.models import HourlyPoint, WeatherBundle
 from weather_brief.utils import aqi_category, beaufort_level, fmt_int, format_hour_ranges
 
 
@@ -50,47 +51,23 @@ def render_period_table(bundle: WeatherBundle, segments: list[tuple[str, int, in
     return "\n".join(lines)
 
 
-def render_morning_brief(
-    bundle: WeatherBundle,
-    thresholds: dict[str, Any],
-    features: dict[str, bool] | None = None,
+def _format_rain_and_wind(
+    rain_pts: list[HourlyPoint],
+    sm: dict[str, Any],
+    rain_mm_min: float,
+    gust_warn: float,
+    gust_severe: float,
 ) -> tuple[str, str]:
-    feat = dict(DEFAULT_FEATURES)
-    if features:
-        feat.update(features)
-
-    day_start = int(thresholds.get("day_start_hour", 8))
-    day_end = int(thresholds.get("day_end_hour", 23))
-    rain_prob_min = int(thresholds.get("rain_prob_min", 40))
-    rain_mm_min = float(thresholds.get("rain_mm_min", 0.1))
-    gust_warn = float(thresholds.get("gust_umbrella_warn", 29))
-    gust_severe = float(thresholds.get("gust_severe", 39))
-    uv_min = float(thresholds.get("uv_sunscreen_min", 3.0))
-    uv_tan_min = float(thresholds.get("uv_tanning_min", 2.0))
-    swing_warn = float(thresholds.get("temp_swing_layer_warn", 10.0))
-
-    day_pts = select_hours(bundle.hourly, day_start, day_end)
-    sm = summarize_period(day_pts)
-
-    rain_pts = [p for p in day_pts if p.rain_prob >= rain_prob_min or p.rain_mm >= rain_mm_min]
-    rain_hours = [p.hour for p in rain_pts]
-    uv_pts = [p for p in day_pts if p.uv_index >= uv_min]
-    uv_hours = [p.hour for p in uv_pts]
-    uv_mild_pts = [p for p in day_pts if uv_tan_min <= p.uv_index < uv_min] if uv_tan_min < uv_min else []
-    uv_mild_hours = [p.hour for p in uv_mild_pts]
-    has_rain = bool(rain_pts)
-
-    if has_rain:
-        rain_range = format_hour_ranges(rain_hours, compact=True)
+    all_lv = beaufort_level(sm["max_gust"])
+    if rain_pts:
+        rain_range = format_hour_ranges([p.hour for p in rain_pts], compact=True)
         has_snow = any(any(k in p.weather_text for k in ("雪", "冻雨", "冰雹")) for p in rain_pts)
         rain_gust = max(p.wind_gust for p in rain_pts)
         gust_lv = beaufort_level(rain_gust)
 
         if has_snow:
-            precip_label = "降雪/雨夹雪"
-            shoe_note = "，防滑保暖"
             umbrella_line = (
-                f"**带伞** {rain_range}{precip_label}({sm['max_rain_prob']}%/{sm['total_rain_mm']:.1f}mm{shoe_note})"
+                f"**带伞** {rain_range}降雪/雨夹雪({sm['max_rain_prob']}%/{sm['total_rain_mm']:.1f}mm，防滑保暖)"
             )
             title_rain = "带伞(雪)"
         elif sm["total_rain_mm"] < rain_mm_min:
@@ -109,30 +86,37 @@ def render_morning_brief(
         elif rain_gust >= gust_warn:
             wind_note = f"，降雨时段风偏大({gust_lv}级)慎撑伞"
             if sm["max_gust"] >= gust_severe:
-                all_lv = beaufort_level(sm["max_gust"])
                 wind_note += f"，另@{sm['max_gust_hour']}点达{all_lv}级大风"
         elif sm["max_gust"] >= gust_severe:
-            all_lv = beaufort_level(sm["max_gust"])
             wind_note = f"，⚠️全天另有{all_lv}级大风(@{sm['max_gust_hour']}点)注意防风"
         elif sm["max_gust"] >= gust_warn:
-            all_lv = beaufort_level(sm["max_gust"])
             wind_note = f"，另有{all_lv}级大风(@{sm['max_gust_hour']}点)注意防风"
         else:
             wind_note = ""
+        return title_rain, umbrella_line + wind_note
+
+    if sm["max_gust"] >= gust_severe:
+        wind_note = f"，⚠️全天有{all_lv}级大风注意防风"
+    elif sm["max_gust"] >= gust_warn:
+        wind_note = f"，风偏大({all_lv}级)注意防风"
     else:
-        umbrella_line = "无需带伞"
-        title_rain = "无雨"
-        gust_lv = beaufort_level(sm["max_gust"])
-        if sm["max_gust"] >= gust_severe:
-            wind_note = f"，⚠️全天有{gust_lv}级大风注意防风"
-        elif sm["max_gust"] >= gust_warn:
-            wind_note = f"，风偏大({gust_lv}级)注意防风"
-        else:
-            wind_note = "，风温和"
-    umbrella_full = umbrella_line + wind_note
+        wind_note = "，风温和"
+    return "无雨", "无需带伞" + wind_note
+
+
+def _format_uv_advice(
+    day_pts: list[HourlyPoint],
+    sm: dict[str, Any],
+    uv_min: float,
+    uv_tan_min: float,
+    gust_warn: float,
+    gust_severe: float,
+) -> tuple[str, str]:
+    uv_pts = [p for p in day_pts if p.uv_index >= uv_min]
+    uv_mild_pts = [p for p in day_pts if uv_tan_min <= p.uv_index < uv_min] if uv_tan_min < uv_min else []
 
     if uv_pts:
-        uv_range = format_hour_ranges(uv_hours, compact=True)
+        uv_range = format_hour_ranges([p.hour for p in uv_pts], compact=True)
         uv_max_gust = max(p.wind_gust for p in uv_pts)
         if uv_max_gust >= gust_severe:
             sun_umbrella_advice = "风太大不建议打伞，改涂防晒/戴帽"
@@ -142,13 +126,14 @@ def render_morning_brief(
             sun_umbrella_advice = "**可打伞防晒**"
         uv_full = f"**需防晒** {uv_range}（峰值**{sm['max_uv']:.1f}**@{sm['max_uv_hour']}点），{sun_umbrella_advice}"
         if uv_mild_pts:
-            mild_range = format_hour_ranges(uv_mild_hours, compact=True)
+            mild_range = format_hour_ranges([p.hour for p in uv_mild_pts], compact=True)
             mild_max_gust = max(p.wind_gust for p in uv_mild_pts)
             mild_action = "建议涂防晒" if mild_max_gust >= gust_warn else "可打伞/涂防晒"
             uv_full += f"；另{mild_range}防晒黑{mild_action}"
-        title_uv = f"防晒(UV{sm['max_uv']:.0f})"
-    elif uv_mild_pts:
-        mild_range = format_hour_ranges(uv_mild_hours, compact=True)
+        return f"防晒(UV{sm['max_uv']:.0f})", uv_full
+
+    if uv_mild_pts:
+        mild_range = format_hour_ranges([p.hour for p in uv_mild_pts], compact=True)
         mild_max_gust = max(p.wind_gust for p in uv_mild_pts)
         if mild_max_gust >= gust_severe:
             mild_action = "风太大难打伞，防晒黑建议涂防晒/戴帽"
@@ -156,11 +141,35 @@ def render_morning_brief(
             mild_action = "风偏大难打伞，防晒黑建议涂防晒"
         else:
             mild_action = "户外久待防晒黑**可打伞**/涂防晒"
-        uv_full = f"防晒伤免涂（峰值**{sm['max_uv']:.1f}**@{sm['max_uv_hour']}点），{mild_range}{mild_action}"
-        title_uv = "轻防晒"
-    else:
-        uv_full = f"无需防晒（最高{sm['max_uv']:.1f}）"
-        title_uv = "免防晒"
+        return "轻防晒", f"防晒伤免涂（峰值**{sm['max_uv']:.1f}**@{sm['max_uv_hour']}点），{mild_range}{mild_action}"
+
+    return "免防晒", f"无需防晒（最高{sm['max_uv']:.1f}）"
+
+
+def render_morning_brief(
+    bundle: WeatherBundle,
+    thresholds: dict[str, Any],
+    features: dict[str, bool] | None = None,
+) -> tuple[str, str]:
+    feat = {**DEFAULT_FEATURES, **(features or {})}
+
+    day_start = int(thresholds.get("day_start_hour", 8))
+    day_end = int(thresholds.get("day_end_hour", 23))
+    rain_prob_min = int(thresholds.get("rain_prob_min", 40))
+    rain_mm_min = float(thresholds.get("rain_mm_min", 0.1))
+    gust_warn = float(thresholds.get("gust_umbrella_warn", 29))
+    gust_severe = float(thresholds.get("gust_severe", 39))
+    uv_min = float(thresholds.get("uv_sunscreen_min", 3.0))
+    uv_tan_min = float(thresholds.get("uv_tanning_min", 2.0))
+    swing_warn = float(thresholds.get("temp_swing_layer_warn", 10.0))
+
+    day_pts = select_hours(bundle.hourly, day_start, day_end)
+    sm = summarize_period(day_pts)
+    rain_pts = [p for p in day_pts if is_rainy_point(p, rain_prob_min, rain_mm_min)]
+    has_rain = bool(rain_pts)
+
+    title_rain, umbrella_full = _format_rain_and_wind(rain_pts, sm, rain_mm_min, gust_warn, gust_severe)
+    title_uv, uv_full = _format_uv_advice(day_pts, sm, uv_min, uv_tan_min, gust_warn, gust_severe)
 
     comfort_tag, hum_tips = (
         evaluate_humidity_tips(sm, has_rain) if feat["show_humidity_tips"] else (None, [])
@@ -231,9 +240,7 @@ def render_noon_alert(
     thresholds: dict[str, Any],
     features: dict[str, bool] | None = None,
 ) -> tuple[str, str]:
-    feat = dict(DEFAULT_FEATURES)
-    if features:
-        feat.update(features)
+    feat = {**DEFAULT_FEATURES, **(features or {})}
     short_date = bundle.date_str[5:]
     title = f"⚠️ 午间变盘 | {short_date} {bundle.location_name} 下午有明显变化"
     table_md = render_period_table(

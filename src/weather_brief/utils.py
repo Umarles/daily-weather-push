@@ -2,27 +2,28 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import hashlib
+import http.client
 import json
 import math
 import re
 import socket
 import ssl
+import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 from datetime import datetime, timedelta, timezone
 from typing import Any
-
-try:
-    from zoneinfo import ZoneInfo
-except ImportError:  # pragma: no cover
-    ZoneInfo = None  # type: ignore[assignment]
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 USER_AGENT = "daily-weather-push/2.2.0 (+https://github.com)"
 HTTP_TIMEOUT = 15
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+POST_RETRYABLE_HTTP_CODES = frozenset({502, 503, 504})
 
 
 def is_truthy(val: str | None) -> bool:
@@ -43,19 +44,17 @@ def compute_location_hash(location_key: str, lat: float, lon: float) -> str:
 
 
 def get_local_now(tz_name: str) -> datetime:
-    if ZoneInfo is not None:
-        try:
-            return datetime.now(ZoneInfo(tz_name))
-        except Exception:
-            pass
-    return datetime.now(timezone(timedelta(hours=8)))
+    try:
+        return datetime.now(ZoneInfo(tz_name))
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return datetime.now(timezone(timedelta(hours=8)))
 
 
 def _decompress_if_gzip(raw: bytes, encoding: str = "") -> bytes:
     if "gzip" in encoding.lower() or (len(raw) >= 2 and raw[:2] == b"\x1f\x8b"):
         try:
             return gzip.decompress(raw)
-        except Exception:
+        except (OSError, EOFError, zlib.error):
             return raw
     return raw
 
@@ -72,7 +71,7 @@ def _extract_http_error_detail(exc: urllib.error.HTTPError) -> str:
             parts = [p for p in (title, msg) if p]
             if parts:
                 return f" ({': '.join(parts)})"
-    except Exception:
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError):
         pass
     return ""
 
@@ -108,6 +107,30 @@ def classify_network_error(exc: BaseException) -> str:
     return "other"
 
 
+def format_error_reason_suffix(exc: BaseException) -> str:
+    reason = classify_network_error(exc)
+    return f" reason={reason}" if reason != "other" else ""
+
+
+def log_provider_warning(
+    source: str,
+    stage: str,
+    exc: BaseException,
+    *,
+    mask_logs: bool,
+    plain_prefix: str,
+    fallback: str | None = None,
+) -> None:
+    if mask_logs:
+        fb = f" fallback={fallback}" if fallback else ""
+        print(
+            f"[warn] source={source} stage={stage}{fb} error={type(exc).__name__}{format_error_reason_suffix(exc)}",
+            file=sys.stderr,
+        )
+    else:
+        print(f"[warn] {plain_prefix}: {exc}", file=sys.stderr)
+
+
 def _parse_retry_after_seconds(exc: urllib.error.HTTPError, max_seconds: float = 30.0) -> float | None:
     if not exc.headers:
         return None
@@ -115,6 +138,53 @@ def _parse_retry_after_seconds(exc: urllib.error.HTTPError, max_seconds: float =
     if raw.isdigit():
         return min(float(raw), max_seconds)
     return None
+
+
+def _http_request_json(
+    url: str,
+    *,
+    method: str,
+    headers: dict[str, str],
+    data: bytes | None = None,
+    timeout: int = HTTP_TIMEOUT,
+    retries: int = 3,
+    backoff_base: float = 3.0,
+    retryable_codes: set[int] | frozenset[int] = RETRYABLE_HTTP_CODES,
+    decompress_gzip: bool = False,
+    honor_retry_after: bool = False,
+    wrap_http_error: bool = False,
+) -> Any:
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                if decompress_gzip:
+                    raw = _decompress_if_gzip(raw, resp.headers.get("Content-Encoding") or "")
+                return json.loads(raw.decode())
+        except urllib.error.HTTPError as exc:
+            if exc.code in retryable_codes and attempt < retries:
+                delay = backoff_base * (2**attempt)
+                if honor_retry_after:
+                    retry_after = _parse_retry_after_seconds(exc)
+                    if retry_after is not None:
+                        delay = max(delay, retry_after)
+                with contextlib.suppress(Exception):
+                    exc.close()
+                time.sleep(delay)
+                continue
+            if wrap_http_error:
+                detail = _extract_http_error_detail(exc)
+                reason = f" {exc.reason}" if exc.reason else ""
+                with contextlib.suppress(Exception):
+                    exc.close()
+                raise RuntimeError(f"HTTP {exc.code}{reason}{detail}") from None
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt < retries:
+                time.sleep(backoff_base * (2**attempt))
+                continue
+            raise
 
 
 def http_get_json(
@@ -131,29 +201,18 @@ def http_get_json(
     }
     if headers:
         req_headers.update(headers)
-
-    for attempt in range(retries + 1):
-        req = urllib.request.Request(url, headers=req_headers, method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = _decompress_if_gzip(resp.read(), resp.headers.get("Content-Encoding") or "")
-                return json.loads(raw.decode())
-        except urllib.error.HTTPError as exc:
-            detail = _extract_http_error_detail(exc)
-            if exc.code in RETRYABLE_HTTP_CODES and attempt < retries:
-                delay = backoff_base * (2**attempt)
-                retry_after = _parse_retry_after_seconds(exc)
-                if retry_after is not None:
-                    delay = max(delay, retry_after)
-                time.sleep(delay)
-                continue
-            reason = f" {exc.reason}" if exc.reason else ""
-            raise RuntimeError(f"HTTP {exc.code}{reason}{detail}") from None
-        except (urllib.error.URLError, TimeoutError, OSError):
-            if attempt < retries:
-                time.sleep(backoff_base * (2**attempt))
-                continue
-            raise
+    return _http_request_json(
+        url,
+        method="GET",
+        headers=req_headers,
+        timeout=timeout,
+        retries=retries,
+        backoff_base=backoff_base,
+        retryable_codes=RETRYABLE_HTTP_CODES,
+        decompress_gzip=True,
+        honor_retry_after=True,
+        wrap_http_error=True,
+    )
 
 
 def http_post_json(
@@ -164,31 +223,20 @@ def http_post_json(
     backoff_base: float = 2.0,
 ) -> Any:
     body = json.dumps(payload, ensure_ascii=False).encode()
-    for attempt in range(retries + 1):
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Content-Type": "application/json; charset=utf-8",
-                "Accept": "application/json",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-                return json.loads(raw.decode())
-        except urllib.error.HTTPError as exc:
-            if exc.code in (502, 503, 504) and attempt < retries:
-                time.sleep(backoff_base * (2**attempt))
-                continue
-            raise
-        except (urllib.error.URLError, TimeoutError, OSError):
-            if attempt < retries:
-                time.sleep(backoff_base * (2**attempt))
-                continue
-            raise
+    return _http_request_json(
+        url,
+        method="POST",
+        data=body,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+        },
+        timeout=timeout,
+        retries=retries,
+        backoff_base=backoff_base,
+        retryable_codes=POST_RETRYABLE_HTTP_CODES,
+    )
 
 
 def compute_dew_point(temp_c: float, rh_pct: float) -> float:
@@ -263,6 +311,10 @@ def format_hour_ranges(hours: list[int], compact: bool = False) -> str:
     if compact:
         return "、".join(f"{s}–{e + 1}点" for s, e in ranges)
     return "、".join(f"{s:02d}:00–{e + 1:02d}:00" for s, e in ranges)
+
+
+def clamp_percent(val: int) -> int:
+    return max(0, min(100, val))
 
 
 def safe_float(val: Any, default: float | None = None) -> float | None:
